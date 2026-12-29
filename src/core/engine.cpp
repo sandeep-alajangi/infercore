@@ -370,4 +370,27 @@ GenerationResult AcceleratedEngine::generate(std::span<const int32_t> prompt_tok
     return res;
 }
 
+#if !defined(__APPLE__)
+struct MetalResidentEngine::Impl {};
+MetalResidentEngine::MetalResidentEngine(const TransformerModel&, WeightPrecision, int64_t) {
+    throw std::runtime_error("MetalResidentEngine is only supported on Apple Silicon macOS");
+}
+MetalResidentEngine::~MetalResidentEngine() = default;
+MetalResidentEngine::MetalResidentEngine(MetalResidentEngine&&) noexcept = default;
+MetalResidentEngine& MetalResidentEngine::operator=(MetalResidentEngine&&) noexcept = default;
+bool MetalResidentEngine::is_available() noexcept { return false; }
+const ModelConfig& MetalResidentEngine::config() const noexcept { std::terminate(); }
+WeightPrecision MetalResidentEngine::precision() const noexcept { return WeightPrecision::F16; }
+std::string MetalResidentEngine::device_name() const { return "unavailable"; }
+double MetalResidentEngine::pack_time_ms() const noexcept { return 0.0; }
+size_t MetalResidentEngine::packed_weight_bytes() const noexcept { return 0; }
+int64_t MetalResidentEngine::max_seq_len() const noexcept { return 0; }
+void MetalResidentEngine::reset_kv_cache() noexcept {}
+void MetalResidentEngine::forward_token(int32_t, int64_t, std::vector<float>&, bool) {}
+void MetalResidentEngine::forward_prefill(std::span<const int32_t>, int64_t, std::vector<float>&) {}
+GenerationResult MetalResidentEngine::generate(std::span<const int32_t>, int32_t, const SamplingParams&) {
+    return {};
+}
+#endif
+
 }  // namespace infercore

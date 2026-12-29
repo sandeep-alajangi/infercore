@@ -1,7 +1,7 @@
 {
   "model": "Qwen2.5-1.5B-Instruct",
   "prompt_token_count": 34,
-  "pytorch_ref_ms": 324.04112501535565,
+  "pytorch_ref_ms": 1486.3369999802671,
   "logit_comparisons": {
     "cpu_f32_amx": {
       "max_abs_err": 0.0002467632293701172,
@@ -11,37 +11,37 @@
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 193.477
+      "prefill_ms": 205.862
     },
     "metal_f16": {
-      "max_abs_err": 0.00025016069412231445,
-      "mean_abs_err": 3.816386379185133e-05,
+      "max_abs_err": 0.0002758502960205078,
+      "mean_abs_err": 4.247314791427925e-05,
       "cosine_similarity": 1.0,
       "ref_top1": 785,
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1654.538
+      "prefill_ms": 412.082
     },
     "metal_i8_g32": {
-      "max_abs_err": 0.2741279602050781,
-      "mean_abs_err": 0.046903133392333984,
+      "max_abs_err": 0.2741217613220215,
+      "mean_abs_err": 0.04690178856253624,
       "cosine_similarity": 0.9999430179595947,
       "ref_top1": 785,
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1359.923
+      "prefill_ms": 282.529
     },
     "metal_i4_g32": {
-      "max_abs_err": 6.158779144287109,
-      "mean_abs_err": 1.1730402708053589,
-      "cosine_similarity": 0.9686174392700195,
+      "max_abs_err": 6.158785820007324,
+      "mean_abs_err": 1.1730421781539917,
+      "cosine_similarity": 0.96861732006073,
       "ref_top1": 785,
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1408.378
+      "prefill_ms": 184.009
     }
   },
   "generation_samples": {
@@ -57,8 +57,8 @@
         151645
       ],
       "decoded_text": "The capital of France is Paris.",
-      "prefill_ms": 1684.365,
-      "decode_tok_per_sec": 16.385
+      "prefill_ms": 408.925,
+      "decode_tok_per_sec": 69.043
     },
     "metal_i4_g32": {
       "generated_tokens": [
@@ -72,8 +72,8 @@
         151645
       ],
       "decoded_text": "The capital of France is Paris.",
-      "prefill_ms": 1410.288,
-      "decode_tok_per_sec": 18.709
+      "prefill_ms": 182.798,
+      "decode_tok_per_sec": 136.169
     }
   }
 }

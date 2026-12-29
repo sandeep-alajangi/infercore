@@ -431,7 +431,7 @@ int main(int argc, char** argv) {
             151645, 198, 151644, 77091, 198
         };
 
-        auto run_real = [&](ComputeBackend& be, WeightPrecision prec) {
+        auto run_real = [&](ComputeBackend& be, WeightPrecision prec, const std::string& label_override = "") {
             be.clear_buffer_cache();
             AcceleratedEngine eng(real_model, be, prec);
             // Warmup 1 short call to populate Metal weight cache / CPU caches
@@ -439,7 +439,7 @@ int main(int argc, char** argv) {
             const GenerationResult g = eng.generate(real_prompt, 16);
 
             RealModelRun r;
-            r.backend = std::string(be.name());
+            r.backend = label_override.empty() ? std::string(be.name()) : label_override;
             r.precision = std::string(precision_name(prec));
             r.weight_gb = static_cast<double>(eng.packed_weight_bytes()) / 1e9;
             r.pack_ms = eng.pack_time_ms();
@@ -450,7 +450,34 @@ int main(int argc, char** argv) {
             r.achieved_decode_gbps = r.weight_gb * r.decode_tok_s;
             real_runs.push_back(r);
 
-            std::cout << "  " << std::setw(20) << std::left << r.backend
+            std::cout << "  " << std::setw(24) << std::left << r.backend
+                      << " " << std::setw(8) << r.precision
+                      << " | Wt=" << std::setprecision(2) << r.weight_gb << " GB"
+                      << " | Prefill=" << std::setprecision(1) << r.prefill_tok_s << " tok/s (" << r.prefill_ms << " ms)"
+                      << " | Decode=" << std::setprecision(2) << r.decode_tok_s << " tok/s (TPOT=" << r.decode_tpot_ms << " ms, "
+                      << r.achieved_decode_gbps << " GB/s)\n";
+        };
+
+        auto run_real_metal_batched = [&](WeightPrecision prec) {
+            MetalResidentEngine gpu_eng(real_model, prec, 512);
+            // Warmup 1 short generation
+            (void)gpu_eng.generate(std::span<const int32_t>(real_prompt).subspan(0, 4), 2);
+            gpu_eng.reset_kv_cache();
+            const GenerationResult g = gpu_eng.generate(real_prompt, 24);
+
+            RealModelRun r;
+            r.backend = "metal_msl_single_cmdbuf";
+            r.precision = std::string(precision_name(prec));
+            r.weight_gb = static_cast<double>(gpu_eng.packed_weight_bytes()) / 1e9;
+            r.pack_ms = gpu_eng.pack_time_ms();
+            r.prefill_ms = g.prefill_ms;
+            r.prefill_tok_s = g.prefill_tok_per_sec;
+            r.decode_tok_s = g.decode_tok_per_sec;
+            r.decode_tpot_ms = (g.decode_tok_per_sec > 0.0) ? (1000.0 / g.decode_tok_per_sec) : 0.0;
+            r.achieved_decode_gbps = r.weight_gb * r.decode_tok_s;
+            real_runs.push_back(r);
+
+            std::cout << "  " << std::setw(24) << std::left << r.backend
                       << " " << std::setw(8) << r.precision
                       << " | Wt=" << std::setprecision(2) << r.weight_gb << " GB"
                       << " | Prefill=" << std::setprecision(1) << r.prefill_tok_s << " tok/s (" << r.prefill_ms << " ms)"
@@ -463,10 +490,59 @@ int main(int argc, char** argv) {
         run_real(*cpu, WeightPrecision::I8_G32);
         run_real(*cpu, WeightPrecision::I4_G32);
         if (has_metal) {
-            run_real(*metal, WeightPrecision::F16);
-            run_real(*metal, WeightPrecision::I8_G32);
-            run_real(*metal, WeightPrecision::I4_G32);
+            run_real(*metal, WeightPrecision::F16, "metal_msl_per_op_sync");
+            run_real(*metal, WeightPrecision::I8_G32, "metal_msl_per_op_sync");
+            run_real(*metal, WeightPrecision::I4_G32, "metal_msl_per_op_sync");
             metal->clear_buffer_cache();
+
+            run_real_metal_batched(WeightPrecision::F16);
+            run_real_metal_batched(WeightPrecision::I8_G32);
+            run_real_metal_batched(WeightPrecision::I4_G32);
+
+            // Capture a real wall-clock Before-vs-After Perfetto trace on INT4 (10 decode tokens each)
+            PerfettoTracer ba_tracer(256);
+            {
+                // Lane 1: BEFORE (280 syncs/token per-op MetalBackend)
+                metal->clear_buffer_cache();
+                AcceleratedEngine sync_eng(real_model, *metal, WeightPrecision::I4_G32);
+                ContiguousKVCache kv_sync(real_model.config(), 64);
+                std::vector<float> logits;
+                sync_eng.forward_prefill(real_prompt, 0, kv_sync, logits);
+                int32_t tok = Sampler::argmax(logits);
+                uint64_t t_cursor = 0;
+                for (int step = 0; step < 10; ++step) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    sync_eng.forward_token(tok, static_cast<int64_t>(real_prompt.size()) + step, kv_sync, logits);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const uint64_t dur = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+                    ba_tracer.record_span("metal_before", "per_op_sync_280_barriers", t_cursor, dur,
+                                          /*tid=*/1, static_cast<uint32_t>(step + 1), 0, 1);
+                    t_cursor += dur;
+                    tok = Sampler::argmax(logits);
+                }
+                metal->clear_buffer_cache();
+            }
+            {
+                // Lane 2: AFTER (1 single MTLCommandBuffer + 1 sync/token MetalResidentEngine)
+                MetalResidentEngine batch_eng(real_model, WeightPrecision::I4_G32, 64);
+                std::vector<float> logits;
+                batch_eng.forward_prefill(real_prompt, 0, logits);
+                int32_t tok = Sampler::argmax(logits);
+                uint64_t t_cursor = 0;
+                for (int step = 0; step < 10; ++step) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    batch_eng.forward_token(tok, static_cast<int64_t>(real_prompt.size()) + step, logits);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const uint64_t dur = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+                    ba_tracer.record_span("metal_after", "single_cmdbuf_1_sync", t_cursor, dur,
+                                          /*tid=*/2, static_cast<uint32_t>(step + 1), 0, 1);
+                    t_cursor += dur;
+                    tok = Sampler::argmax(logits);
+                }
+            }
+            ba_tracer.write_chrome_trace_json(out_dir / "metal_batched_before_after_trace.json");
         }
         std::cout << "\n";
     }

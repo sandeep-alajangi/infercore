@@ -108,4 +108,57 @@ private:
     PackedWeight lm_head_;
 };
 
+/// GPU-resident single-command-buffer Apple Metal decode & prefill engine.
+///
+/// Eliminates per-op CPU<->GPU `waitUntilCompleted` synchronization (~280 barriers/token) by:
+///   1. Packing weights directly into persistent `MTLResourceStorageModeShared` buffers in
+///      parallel across host CPU threads (zero duplicate RAM allocation on Apple Silicon).
+///   2. Keeping all intermediate activations and the KV cache resident in GPU unified memory.
+///   3. Encoding all decoder layers (RMSNorm, fused bias/residual GEMV, RoPE, SwiGLU, GQA
+///      attention) + final norm + lm_head into ONE `MTLCommandBuffer` and ONE sync per token.
+class MetalResidentEngine {
+public:
+    MetalResidentEngine(const TransformerModel& model,
+                        WeightPrecision precision,
+                        int64_t max_seq_len = 2048);
+    ~MetalResidentEngine();
+
+    MetalResidentEngine(const MetalResidentEngine&) = delete;
+    MetalResidentEngine& operator=(const MetalResidentEngine&) = delete;
+    MetalResidentEngine(MetalResidentEngine&&) noexcept;
+    MetalResidentEngine& operator=(MetalResidentEngine&&) noexcept;
+
+    [[nodiscard]] static bool is_available() noexcept;
+
+    [[nodiscard]] const ModelConfig& config() const noexcept;
+    [[nodiscard]] WeightPrecision precision() const noexcept;
+    [[nodiscard]] std::string device_name() const;
+    [[nodiscard]] double pack_time_ms() const noexcept;
+    [[nodiscard]] size_t packed_weight_bytes() const noexcept;
+    [[nodiscard]] int64_t max_seq_len() const noexcept;
+
+    void reset_kv_cache() noexcept;
+
+    /// Single-token forward pass encoded in ONE MTLCommandBuffer with ONE waitUntilCompleted.
+    void forward_token(int32_t token_id,
+                       int64_t pos,
+                       std::vector<float>& logits_out,
+                       bool compute_logits = true);
+
+    /// Causal prefill over `tokens` starting at `start_pos`, encoding all prompt tokens into
+    /// ONE single MTLCommandBuffer and returning only the final token's logits.
+    void forward_prefill(std::span<const int32_t> tokens,
+                         int64_t start_pos,
+                         std::vector<float>& last_logits_out);
+
+    /// End-to-end prefill + autoregressive decode with wall-clock TTFT & TPOT measurement.
+    [[nodiscard]] GenerationResult generate(std::span<const int32_t> prompt_tokens,
+                                            int32_t max_new_tokens,
+                                            const SamplingParams& params = {});
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace infercore

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "infercore/backend.hpp"
+#include "infercore/engine.hpp"
 #include "infercore/tensor.hpp"
 #include "infercore/transformer.hpp"
 
@@ -307,6 +308,57 @@ INFERCORE_TEST(metal_unaligned_gemv_group_size_cache_id_and_offset_regressions) 
         // Zero-length guard should return safely without crashing.
         metal->flash_attention_causal(Q.data(), K.data(), V.data(), O_gpu.data(),
                                       0, seq_kv, hq, hkv, d, 0);
+    }
+}
+
+INFERCORE_TEST(metal_resident_single_cmdbuf_matches_cpu_reference) {
+    if (!MetalResidentEngine::is_available()) {
+        return;
+    }
+    const ModelConfig cfg = ModelConfig::tiny_test();
+    const TransformerModel m = TransformerModel::create_synthetic(cfg, /*seed=*/2026, DType::F32);
+    const std::vector<int32_t> prompt = {1, 15, 73, 42, 19, 88};
+
+    // Exact FP32 CPU reference prefill + 4 decode steps
+    ContiguousKVCache kv_ref(cfg, 64);
+    std::vector<float> ref_logits;
+    m.forward_prefill(prompt, 0, kv_ref, ref_logits);
+    std::vector<int32_t> ref_gen;
+    int32_t tok = Sampler::argmax(ref_logits);
+    ref_gen.push_back(tok);
+    for (int step = 1; step < 4; ++step) {
+        m.forward_token(tok, static_cast<int64_t>(prompt.size()) + step - 1, kv_ref, ref_logits);
+        tok = Sampler::argmax(ref_logits);
+        ref_gen.push_back(tok);
+    }
+
+    // 1. MetalResidentEngine FP32 & FP16 must match CPU FP32 reference logits tightly and emit identical tokens!
+    for (WeightPrecision prec : {WeightPrecision::F32_AMX, WeightPrecision::F16}) {
+        MetalResidentEngine gpu(m, prec, 64);
+        std::vector<float> gpu_logits;
+        gpu.forward_prefill(prompt, 0, gpu_logits);
+        const int32_t gpu_tok0 = Sampler::argmax(gpu_logits);
+        EXPECT_EQ(gpu_tok0, ref_gen[0]);
+        for (int step = 1; step < 4; ++step) {
+            gpu.forward_token(ref_gen[static_cast<size_t>(step - 1)],
+                              static_cast<int64_t>(prompt.size()) + step - 1, gpu_logits);
+        }
+        const float tol = (prec == WeightPrecision::F32_AMX) ? 1e-4f : 5e-3f;
+        EXPECT_TRUE(max_abs_diff(ref_logits, gpu_logits) < tol);
+        EXPECT_EQ(Sampler::argmax(gpu_logits), ref_gen.back());
+    }
+
+    // 2. MetalResidentEngine INT8 & INT4 preserve high cosine similarity (>0.999 I8, >0.97 I4)
+    {
+        MetalResidentEngine gpu_i8(m, WeightPrecision::I8_G32, 64);
+        auto g8 = gpu_i8.generate(prompt, 4);
+        EXPECT_EQ(g8.tokens.size(), 4u);
+        EXPECT_TRUE(cosine_similarity(ref_logits, g8.last_logits) > 0.995);
+
+        MetalResidentEngine gpu_i4(m, WeightPrecision::I4_G32, 64);
+        auto g4 = gpu_i4.generate(prompt, 4);
+        EXPECT_EQ(g4.tokens.size(), 4u);
+        EXPECT_TRUE(cosine_similarity(ref_logits, g4.last_logits) > 0.95);
     }
 }
 

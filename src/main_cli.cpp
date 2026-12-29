@@ -43,7 +43,7 @@ void print_usage() {
     std::cout
         << "infercore_cli — C++20 LLM inference engine & /inferz server\n"
         << "Usage:\n"
-        << "  infercore_cli --model-dir <path> [--backend cpu|metal] [--precision f32|f16|i8|i4]\n"
+        << "  infercore_cli --model-dir <path> [--backend cpu|metal|metal-sync] [--precision f32|f16|i8|i4]\n"
         << "                --prompt-tokens \"id1,id2,...\" [--max-new-tokens 16]\n"
         << "                [--dump-logits out.bin] [--serve <port>]\n";
 }
@@ -91,8 +91,58 @@ int main(int argc, char** argv) {
         const auto t_load1 = std::chrono::steady_clock::now();
         const double mmap_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
+        const WeightPrecision prec = parse_precision(precision_str);
+
+        // Fast GPU-resident single-command-buffer Metal path (`--backend metal` when not serving HTTP)
+        if (backend_name == "metal" && serve_port < 0 && MetalResidentEngine::is_available()) {
+            const std::vector<int32_t> prompt = parse_csv_tokens(prompt_csv);
+            if (prompt.empty()) {
+                throw std::invalid_argument("--prompt-tokens must provide at least one token ID");
+            }
+            const int64_t cap = std::max<int64_t>(256, static_cast<int64_t>(prompt.size()) + max_new_tokens + 16);
+            MetalResidentEngine gpu_eng(model, prec, cap);
+            std::cerr << "[infercore] model=" << model_dir.filename().string()
+                      << " params=" << model.config().parameter_count()
+                      << " mmap_ms=" << std::fixed << std::setprecision(2) << mmap_ms
+                      << " backend=" << gpu_eng.device_name() << " (single_cmdbuf)"
+                      << " precision=" << precision_name(prec)
+                      << " packed_gb=" << std::setprecision(3)
+                      << (static_cast<double>(gpu_eng.packed_weight_bytes()) / 1e9)
+                      << " pack_ms=" << std::setprecision(1) << gpu_eng.pack_time_ms() << "\n";
+
+            if (!dump_logits_path.empty()) {
+                std::vector<float> logits;
+                const auto t0 = std::chrono::steady_clock::now();
+                gpu_eng.forward_prefill(prompt, 0, logits);
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::ofstream out(dump_logits_path, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(logits.data()),
+                          static_cast<std::streamsize>(logits.size() * sizeof(float)));
+                std::cout << "{\"mode\":\"prefill_logits\",\"backend\":\"metal_single_cmdbuf\",\"prompt_tokens\":"
+                          << prompt.size() << ",\"prefill_ms\":" << std::fixed << std::setprecision(3) << ms
+                          << ",\"top1_token\":" << Sampler::argmax(logits) << "}\n";
+                return 0;
+            }
+
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            const GenerationResult gen = gpu_eng.generate(prompt, max_new_tokens, sp);
+            std::cout << "{\"mode\":\"generate\",\"backend\":\"metal_single_cmdbuf\",\"prompt_tokens\":"
+                      << prompt.size() << ",\"generated_tokens\":[";
+            for (size_t i = 0; i < gen.tokens.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << gen.tokens[i];
+            }
+            std::cout << "],\"prefill_ms\":" << std::fixed << std::setprecision(3) << gen.prefill_ms
+                      << ",\"decode_ms\":" << gen.decode_ms
+                      << ",\"prefill_tok_per_sec\":" << gen.prefill_tok_per_sec
+                      << ",\"decode_tok_per_sec\":" << gen.decode_tok_per_sec << "}\n";
+            return 0;
+        }
+
         std::unique_ptr<ComputeBackend> backend;
-        if (backend_name == "metal") {
+        if (backend_name == "metal" || backend_name == "metal-sync") {
             backend = create_metal_backend();
             if (!backend) {
                 std::cerr << "[WARN] Metal GPU unavailable, falling back to CPU Accelerate/NEON.\n";
@@ -102,7 +152,6 @@ int main(int argc, char** argv) {
             backend = create_cpu_backend();
         }
 
-        const WeightPrecision prec = parse_precision(precision_str);
         AcceleratedEngine engine(model, *backend, prec);
 
         std::cerr << "[infercore] model=" << model_dir.filename().string()
