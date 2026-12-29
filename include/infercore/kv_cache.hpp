@@ -68,7 +68,11 @@ public:
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] size_t num_blocks() const noexcept { return num_blocks_; }
     [[nodiscard]] int64_t block_size() const noexcept { return block_size_; }
+    [[nodiscard]] int64_t num_layers() const noexcept { return num_layers_; }
     [[nodiscard]] int64_t kv_dim() const noexcept { return kv_dim_; }
+    [[nodiscard]] size_t block_floats() const noexcept { return block_floats_; }
+    [[nodiscard]] const float* k_pool_data() const noexcept { return k_pool_.data(); }
+    [[nodiscard]] const float* v_pool_data() const noexcept { return v_pool_.data(); }
     [[nodiscard]] size_t free_block_count() const noexcept { return free_list_.size(); }
     [[nodiscard]] size_t block_bytes_f32() const noexcept { return block_floats_ * sizeof(float) * 2; }
     [[nodiscard]] uint32_t ref_count(BlockId block_id) const;

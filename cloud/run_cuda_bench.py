@@ -168,6 +168,59 @@ def verify_and_bench_cuda_so(so_path: Path) -> dict:
     results["gemv_i4_ms"] = dt_i4 * 1e3
     results["gemv_i4_gbps"] = i4_bytes / dt_i4 / 1e9
     results["gemv_i4_cosine_sim"] = float(F.cosine_similarity(y_i4.unsqueeze(0), ref_y.unsqueeze(0)).item())
+
+    # 4. Batched FP16 prefill GEMM verification (M=64, N=1536, K=1536)
+    m_gemm, n_gemm, k_gemm = 64, 1536, 1536
+    a_mat = torch.randn(m_gemm, k_gemm, device=device, dtype=torch.float32) * 0.1
+    w_gemm_f16 = (torch.randn(n_gemm, k_gemm, device=device, dtype=torch.float32) * 0.1).to(torch.float16).contiguous()
+    b_gemm = torch.randn(n_gemm, device=device, dtype=torch.float32) * 0.05
+    c_out = torch.empty(m_gemm, n_gemm, device=device, dtype=torch.float32)
+    rc = lib.infercore_cuda_gemm_f16(
+        ctypes.c_void_p(a_mat.data_ptr()),
+        ctypes.c_void_p(w_gemm_f16.data_ptr()),
+        ctypes.c_void_p(b_gemm.data_ptr()),
+        ctypes.c_void_p(c_out.data_ptr()),
+        ctypes.c_int(m_gemm),
+        ctypes.c_int(n_gemm),
+        ctypes.c_int(k_gemm),
+    )
+    assert rc == 0
+    c_ref = a_mat @ w_gemm_f16.float().T + b_gemm
+    results["gemm_f16_max_abs_err"] = float((c_out - c_ref).abs().max().item())
+
+    # 5. PagedKVCache online-softmax causal GQA attention verification (non-contiguous block table)
+    block_size = 16
+    num_layers = 2
+    layer_idx = 1
+    num_blocks = (seq_kv + block_size - 1) // block_size + 4
+    kv_dim = hkv * d
+    k_pool = torch.zeros(num_blocks, num_layers, block_size, kv_dim, device=device, dtype=torch.float32)
+    v_pool = torch.zeros_like(k_pool)
+    perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)[: (seq_kv + block_size - 1) // block_size].contiguous()
+    for pos in range(seq_kv):
+        phys = int(perm[pos // block_size].item())
+        slot = pos % block_size
+        k_pool[phys, layer_idx, slot] = k[pos].reshape(kv_dim)
+        v_pool[phys, layer_idx, slot] = v[pos].reshape(kv_dim)
+    o_paged = torch.empty_like(q)
+    rc = lib.infercore_cuda_paged_attention_causal(
+        ctypes.c_void_p(q.data_ptr()),
+        ctypes.c_void_p(k_pool.data_ptr()),
+        ctypes.c_void_p(v_pool.data_ptr()),
+        ctypes.c_void_p(perm.data_ptr()),
+        ctypes.c_void_p(o_paged.data_ptr()),
+        ctypes.c_int(seq_q),
+        ctypes.c_int(seq_kv),
+        ctypes.c_int(num_layers),
+        ctypes.c_int(layer_idx),
+        ctypes.c_int(block_size),
+        ctypes.c_int(hq),
+        ctypes.c_int(hkv),
+        ctypes.c_int(d),
+        ctypes.c_int(0),
+    )
+    assert rc == 0
+    results["paged_attn_max_abs_err"] = float((o_paged - o_ref).abs().max().item())
     return results
 
 

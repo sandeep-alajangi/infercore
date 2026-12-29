@@ -17,6 +17,7 @@
 #include "infercore/kv_cache.hpp"
 #include "infercore/radix_cache.hpp"
 #include "infercore/scheduler.hpp"
+#include "infercore/serving.hpp"
 #include "infercore/telemetry.hpp"
 #include "infercore/transformer.hpp"
 
@@ -165,141 +166,28 @@ int main(int argc, char** argv) {
 
         if (serve_port >= 0) {
             std::signal(SIGINT, handle_sigint);
-            const auto server_epoch = std::chrono::steady_clock::now();
-            std::mutex runtime_mu;
-            PagedKVCache kv(model.config(), 256, 16);
-            RadixPrefixCache radix(kv);
             PerfettoTracer tracer(1024);
-            SchedulerConfig scfg;
-            ContinuousBatchScheduler sched(kv, &radix, scfg, &tracer);
+            ServingConfig serve_cfg;
+            serve_cfg.model_name = model_dir.filename().string();
+            serve_cfg.backend_name = std::string(backend->name());
+            serve_cfg.kv_num_blocks = 256;
+            serve_cfg.kv_block_size = 16;
 
-            StepRooflineSample last_sample;
-            last_sample.step_flops = model.config().linear_flops_per_token();
-            last_sample.step_bytes = static_cast<double>(engine.packed_weight_bytes());
-            last_sample.kernel_time_ms = 25.0;
-            last_sample.host_sched_time_ms = 0.5;
-            uint64_t next_cmpl_id = 1;
-
-            auto elapsed_ms = [&server_epoch]() -> double {
-                return std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - server_epoch)
-                    .count();
-            };
+            ContinuousServingRuntime runtime(engine, serve_cfg, &tracer);
+            runtime.start();
 
             InferzHttpServer server(
-                [&]() {
-                    std::lock_guard<std::mutex> lock(runtime_mu);
-                    InferzSnapshot snap;
-                    snap.model_name = model_dir.filename().string();
-                    snap.backend_name = std::string(backend->name());
-                    snap.kv = kv.metrics();
-                    snap.radix = radix.metrics();
-                    snap.scheduler = sched.metrics();
-                    StepRooflineSample s = last_sample;
-                    s.kv_pool_utilization = snap.kv.pool_utilization;
-                    s.recent_preemptions = snap.scheduler.total_preemptions;
-                    snap.roofline = classify_roofline_bottleneck(s);
-                    return snap;
-                },
-                [&](const CompletionRequest& req) {
-                    std::lock_guard<std::mutex> lock(runtime_mu);
-                    CompletionResponse resp;
-                    resp.id = "cmpl-infercore-" + std::to_string(next_cmpl_id++);
-                    resp.model = model_dir.filename().string();
-
-                    std::vector<int32_t> toks = {model.config().bos_token_id};
-                    for (unsigned char c : req.prompt) {
-                        toks.push_back(static_cast<int32_t>(c) % static_cast<int32_t>(model.config().vocab_size));
-                    }
-                    const int32_t max_new = std::max<int32_t>(1, req.max_tokens);
-                    SamplingParams sp;
-                    sp.temperature = req.temperature;
-                    sp.seed = next_cmpl_id * 1337ULL;
-
-                    const double arrival_ms = elapsed_ms();
-                    const SequenceId sid = sched.submit_request(toks, max_new, arrival_ms);
-
-                    ContiguousKVCache req_kv(model.config(), static_cast<int64_t>(toks.size()) + max_new + 2);
-                    Sampler sampler(sp.seed);
-                    std::vector<float> logits;
-                    int32_t last_sampled = model.config().bos_token_id;
-                    double ttft_ms = 0.0;
-                    const auto t_req0 = std::chrono::steady_clock::now();
-
-                    while (sched.has_pending_work()) {
-                        const auto ts0 = std::chrono::steady_clock::now();
-                        ScheduledBatch batch = sched.schedule_step(elapsed_ms());
-                        const auto ts1 = std::chrono::steady_clock::now();
-                        if (batch.empty()) break;
-
-                        std::unordered_map<SequenceId, int32_t> emitted;
-                        const auto tk0 = std::chrono::steady_clock::now();
-                        {
-                            ScopedTraceSpan span(&tracer,
-                                                 batch.total_prefill_tokens > 0 ? "prefill" : "decode",
-                                                 batch.total_prefill_tokens > 0 ? "chunked_prefill" : "decode_step",
-                                                 /*tid=*/2,
-                                                 static_cast<uint32_t>(batch.step_id),
-                                                 static_cast<uint32_t>(batch.total_prefill_tokens),
-                                                 static_cast<uint32_t>(batch.total_decode_tokens));
-                            for (const auto& ch : batch.prefill_chunks) {
-                                // If RadixPrefixCache matched a prefix in PagedKVCache, ensure local contiguous scratch
-                                // also holds [0..start_pos) before running the uncached suffix chunk.
-                                const size_t compute_start =
-                                    std::min<size_t>(ch.start_pos, static_cast<size_t>(req_kv.current_len()));
-                                const size_t compute_len = (ch.start_pos + ch.chunk_len) - compute_start;
-                                const auto slice = std::span<const int32_t>(toks).subspan(compute_start, compute_len);
-                                engine.forward_prefill(slice, static_cast<int64_t>(compute_start), req_kv, logits);
-                                if (ch.is_final_chunk) {
-                                    last_sampled = sampler.sample(logits, sp);
-                                    emitted[ch.seq_id] = last_sampled;
-                                    ttft_ms = std::chrono::duration<double, std::milli>(
-                                                  std::chrono::steady_clock::now() - t_req0)
-                                                  .count();
-                                }
-                            }
-                            for (const auto& dec : batch.decodes) {
-                                engine.forward_token(last_sampled, static_cast<int64_t>(dec.position), req_kv, logits);
-                                last_sampled = sampler.sample(logits, sp);
-                                emitted[dec.seq_id] = last_sampled;
-                            }
-                        }
-                        const auto tk1 = std::chrono::steady_clock::now();
-
-                        const double sched_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-                        const double kernel_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
-                        last_sample.step_flops =
-                            static_cast<double>(batch.total_batched_tokens) * model.config().linear_flops_per_token();
-                        last_sample.step_bytes = static_cast<double>(engine.packed_weight_bytes());
-                        last_sample.kernel_time_ms = std::max(1e-3, kernel_ms);
-                        last_sample.host_sched_time_ms = sched_ms;
-
-                        sched.complete_step(batch, elapsed_ms(), emitted);
-                    }
-
-                    const auto& finished = sched.request(sid);
-                    std::ostringstream oss;
-                    for (size_t i = 0; i < finished.output_tokens.size(); ++i) {
-                        if (i > 0) oss << " ";
-                        oss << finished.output_tokens[i];
-                    }
-                    resp.text = oss.str();
-                    resp.prompt_tokens = static_cast<int32_t>(toks.size());
-                    resp.completion_tokens = static_cast<int32_t>(finished.output_tokens.size());
-                    resp.ttft_ms = ttft_ms;
-                    resp.total_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_req0)
-                                        .count();
-                    return resp;
-                },
+                [&]() { return runtime.snapshot(); },
+                [&](const CompletionRequest& req) { return runtime.handle_completion(req); },
                 &tracer);
             server.start("127.0.0.1", static_cast<uint16_t>(serve_port));
-            std::cerr << "[infercore] HTTP server listening on http://127.0.0.1:"
+            std::cerr << "[infercore] Continuous-batching HTTP server listening on http://127.0.0.1:"
                       << server.bound_port() << "/inferz\n";
             while (!g_shutdown.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             server.stop();
+            runtime.stop();
             return 0;
         }
 

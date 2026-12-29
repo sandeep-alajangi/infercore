@@ -682,6 +682,258 @@ kernel void flash_attention_causal_f32(
         if (d < p.head_dim) o_ptr[d] = o_reg[c] * inv_l;
     }
 }
+
+// -----------------------------------------------------------------------------
+// 7. Tiled simdgroup_matrix_multiply_accumulate FP16 Batched Prefill GEMM
+//    Computes C[M, N] = A[M, K] @ W_f16[N, K]^T (+ bias) (+ residual)
+//    Threadgroup: 128 threads (4 simdgroups in 2x2 layout), 32x32 output tile, BK=32.
+// -----------------------------------------------------------------------------
+struct GemmF16Params {
+    uint M;
+    uint N;
+    uint K;
+    uint has_bias;
+    uint add_residual;
+    uint c_row_offset_elems;
+};
+
+kernel void gemm_f16_simdgroup(
+    device const float* A [[buffer(0)]],
+    device const half* W [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* C [[buffer(3)]],
+    constant GemmF16Params& p [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint kTile = 32u;
+    const uint tile_n = tg_pos.x * kTile;
+    const uint tile_m = tg_pos.y * kTile;
+    if (tile_m >= p.M || tile_n >= p.N) return;
+
+    threadgroup half A_s[kTile][kTile];
+    threadgroup half B_s[kTile][kTile];
+    threadgroup float C_s[kTile][kTile];
+
+    const uint sg_m = (simd_id >> 1u) * 16u;
+    const uint sg_n = (simd_id & 1u) * 16u;
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        for (uint ni = 0u; ni < 2u; ++ni) {
+            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint k0 = 0u; k0 < p.K; k0 += kTile) {
+        // Cooperatively load 32x32 A tile (convert float -> half) and 32x32 W^T tile (half)
+        for (uint idx = tid; idx < kTile * kTile; idx += 128u) {
+            const uint r = idx >> 5u;    // 0..31
+            const uint c = idx & 31u;    // 0..31
+            const uint gm = tile_m + r;
+            const uint gk = k0 + c;
+            A_s[r][c] = (gm < p.M && gk < p.K) ? half(A[gm * p.K + gk]) : half(0.0h);
+
+            // B_s[k_local][n_local] = W[tile_n + n_local, k0 + k_local]
+            const uint gn = tile_n + c;
+            const uint gk_b = k0 + r;
+            B_s[r][c] = (gn < p.N && gk_b < p.K) ? W[gn * p.K + gk_b] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < kTile; kk += 8u) {
+            simdgroup_half8x8 a_frag[2];
+            simdgroup_half8x8 b_frag[2];
+            simdgroup_load(a_frag[0], &A_s[sg_m + 0u][kk], kTile);
+            simdgroup_load(a_frag[1], &A_s[sg_m + 8u][kk], kTile);
+            simdgroup_load(b_frag[0], &B_s[kk][sg_n + 0u], kTile);
+            simdgroup_load(b_frag[1], &B_s[kk][sg_n + 8u], kTile);
+
+            simdgroup_multiply_accumulate(acc[0][0], a_frag[0], b_frag[0], acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a_frag[0], b_frag[1], acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a_frag[1], b_frag[0], acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a_frag[1], b_frag[1], acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store accumulators into staging tile for safe bounds-checked epilogue (handles arbitrary M, N)
+    simdgroup_store(acc[0][0], &C_s[sg_m + 0u][sg_n + 0u], kTile);
+    simdgroup_store(acc[0][1], &C_s[sg_m + 0u][sg_n + 8u], kTile);
+    simdgroup_store(acc[1][0], &C_s[sg_m + 8u][sg_n + 0u], kTile);
+    simdgroup_store(acc[1][1], &C_s[sg_m + 8u][sg_n + 8u], kTile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < kTile * kTile; idx += 128u) {
+        const uint r = idx >> 5u;
+        const uint c = idx & 31u;
+        const uint gm = tile_m + r;
+        const uint gn = tile_n + c;
+        if (gm < p.M && gn < p.N) {
+            float val = C_s[r][c];
+            if (p.has_bias != 0u) val += bias[gn];
+            const uint dst = p.c_row_offset_elems + gm * p.N + gn;
+            C[dst] = (p.add_residual != 0u) ? (C[dst] + val) : val;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Batched NeoX Half-Split RoPE over S tokens starting at `start_pos`
+// -----------------------------------------------------------------------------
+struct RopeBatchParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    uint base_offset_elems;
+    int start_pos;
+};
+
+kernel void rope_batch_inplace_f32(
+    device float* x [[buffer(0)]],
+    device const float* inv_freq [[buffer(1)]],
+    constant RopeBatchParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x;
+    const uint h = gid.y;
+    const uint t = gid.z;
+    const uint half_d = p.head_dim / 2u;
+    if (i >= half_d || h >= p.num_heads || t >= p.seq_len) return;
+
+    const float angle = float(p.start_pos + int(t)) * inv_freq[i];
+    const float cos_a = cos(angle);
+    const float sin_a = sin(angle);
+    const uint tok_stride = p.num_heads * p.head_dim;
+    device float* head = x + p.base_offset_elems + t * tok_stride + h * p.head_dim;
+    const float x1 = head[i];
+    const float x2 = head[i + half_d];
+    head[i] = x1 * cos_a - x2 * sin_a;
+    head[i + half_d] = x2 * cos_a + x1 * sin_a;
+}
+
+// -----------------------------------------------------------------------------
+// 9. PagedKVCache Online-Softmax Causal GQA Attention (zero gather copy)
+//    Physical KV pool layout:
+//      offset(phys_blk, layer_idx, slot) = ((phys_blk * num_layers + layer_idx) * block_size + slot) * kv_dim
+// -----------------------------------------------------------------------------
+struct PagedAttnParams {
+    int seq_q;
+    int context_len;
+    uint num_layers;
+    uint layer_idx;
+    uint block_size;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    int query_pos_offset;
+    float scale;
+};
+
+kernel void paged_gqa_attention_causal_f32(
+    device const float* Q [[buffer(0)]],
+    device const float* K_pool [[buffer(1)]],
+    device const float* V_pool [[buffer(2)]],
+    device const int* block_table [[buffer(3)]],
+    device float* O [[buffer(4)]],
+    constant PagedAttnParams& p [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint qh = gid.x;
+    int qi = int(gid.y);
+    if (qh >= p.num_q_heads || qi >= p.seq_q) return;
+
+    uint group_size = p.num_q_heads / p.num_kv_heads;
+    uint kvh = qh / group_size;
+    int max_kv = min(p.context_len - 1, p.query_pos_offset + qi);
+
+    uint q_stride = p.num_q_heads * p.head_dim;
+    uint kv_dim = p.num_kv_heads * p.head_dim;
+    uint block_floats = p.num_layers * p.block_size * kv_dim;
+    uint layer_offset = p.layer_idx * p.block_size * kv_dim;
+    device const float* q_ptr = Q + uint(qi) * q_stride + qh * p.head_dim;
+    device float* o_ptr = O + uint(qi) * q_stride + qh * p.head_dim;
+
+    uint chunks = (p.head_dim + 31u) / 32u;
+    if (max_kv < 0) {
+        for (uint c = 0; c < chunks; ++c) {
+            uint d = c * 32u + lane;
+            if (d < p.head_dim) o_ptr[d] = 0.0f;
+        }
+        return;
+    }
+
+    float q_reg[8];
+    float o_reg[8];
+    for (uint c = 0; c < chunks; ++c) {
+        uint d = c * 32u + lane;
+        q_reg[c] = (d < p.head_dim) ? q_ptr[d] : 0.0f;
+        o_reg[c] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    constexpr int kTile = 32;
+    threadgroup float tile_scores[32];
+
+    for (int kv_start = 0; kv_start <= max_kv; kv_start += kTile) {
+        int kv_end = min(max_kv + 1, kv_start + kTile);
+        uint tile_len = uint(kv_end - kv_start);
+
+        for (uint t = 0; t < tile_len; ++t) {
+            uint kv_pos = uint(kv_start + int(t));
+            uint phys_blk = uint(block_table[kv_pos / p.block_size]);
+            uint slot = kv_pos % p.block_size;
+            uint base = phys_blk * block_floats + layer_offset + slot * kv_dim + kvh * p.head_dim;
+            device const float* k_ptr = K_pool + base;
+            float partial = 0.0f;
+            for (uint c = 0; c < chunks; ++c) {
+                uint d = c * 32u + lane;
+                if (d < p.head_dim) partial = fma(q_reg[c], k_ptr[d], partial);
+            }
+            float dot_qk = simd_sum(partial) * p.scale;
+            if (lane == 0) tile_scores[t] = dot_qk;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float s_lane = (lane < tile_len) ? tile_scores[lane] : -INFINITY;
+        float tile_max = simd_max(s_lane);
+        float m_new = max(m_i, tile_max);
+        float alpha = (l_i > 0.0f) ? exp(m_i - m_new) : 0.0f;
+
+        if (l_i > 0.0f && alpha != 1.0f) {
+            for (uint c = 0; c < chunks; ++c) o_reg[c] *= alpha;
+        }
+
+        float p_lane = (lane < tile_len) ? exp(s_lane - m_new) : 0.0f;
+        float tile_sum = simd_sum(p_lane);
+        if (lane < tile_len) tile_scores[lane] = p_lane;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = 0; t < tile_len; ++t) {
+            float p_val = tile_scores[t];
+            uint kv_pos = uint(kv_start + int(t));
+            uint phys_blk = uint(block_table[kv_pos / p.block_size]);
+            uint slot = kv_pos % p.block_size;
+            uint base = phys_blk * block_floats + layer_offset + slot * kv_dim + kvh * p.head_dim;
+            device const float* v_ptr = V_pool + base;
+            for (uint c = 0; c < chunks; ++c) {
+                uint d = c * 32u + lane;
+                if (d < p.head_dim) o_reg[c] = fma(p_val, v_ptr[d], o_reg[c]);
+            }
+        }
+        l_i = fma(alpha, l_i, tile_sum);
+        m_i = m_new;
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    for (uint c = 0; c < chunks; ++c) {
+        uint d = c * 32u + lane;
+        if (d < p.head_dim) o_ptr[d] = o_reg[c] * inv_l;
+    }
+}
 )MSL";
 
 struct RmsNormParamsCPU {
@@ -718,6 +970,23 @@ struct RopeParamsCPU {
     int32_t position;
 };
 
+struct RopeBatchParamsCPU {
+    uint32_t seq_len;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t base_offset_elems;
+    int32_t start_pos;
+};
+
+struct GemmF16ParamsCPU {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t has_bias;
+    uint32_t add_residual;
+    uint32_t c_row_offset_elems;
+};
+
 struct DecodeAttnParamsCPU {
     int32_t seq_kv;
     uint32_t num_q_heads;
@@ -730,6 +999,19 @@ struct DecodeAttnParamsCPU {
 struct FlashAttnParamsCPU {
     int32_t seq_q;
     int32_t seq_kv;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    int32_t query_pos_offset;
+    float scale;
+};
+
+struct PagedAttnParamsCPU {
+    int32_t seq_q;
+    int32_t context_len;
+    uint32_t num_layers;
+    uint32_t layer_idx;
+    uint32_t block_size;
     uint32_t num_q_heads;
     uint32_t num_kv_heads;
     uint32_t head_dim;
@@ -788,16 +1070,20 @@ public:
                  id<MTLCommandQueue> queue,
                  id<MTLComputePipelineState> pso_rmsnorm,
                  id<MTLComputePipelineState> pso_gemv_f16,
+                 id<MTLComputePipelineState> pso_gemm_f16,
                  id<MTLComputePipelineState> pso_gemv_i8,
                  id<MTLComputePipelineState> pso_gemv_i4,
-                 id<MTLComputePipelineState> pso_flash_attn)
+                 id<MTLComputePipelineState> pso_flash_attn,
+                 id<MTLComputePipelineState> pso_paged_attn)
         : device_(device),
           queue_(queue),
           pso_rmsnorm_(pso_rmsnorm),
           pso_gemv_f16_(pso_gemv_f16),
+          pso_gemm_f16_(pso_gemm_f16),
           pso_gemv_i8_(pso_gemv_i8),
           pso_gemv_i4_(pso_gemv_i4),
           pso_flash_attn_(pso_flash_attn),
+          pso_paged_attn_(pso_paged_attn),
           cpu_fallback_(create_cpu_backend()) {
         caps_.backend_name = "metal_msl_gpu";
         caps_.device_name = device_.name ? std::string([device_.name UTF8String]) : "Apple Metal GPU";
@@ -812,9 +1098,11 @@ public:
         @autoreleasepool {
             pso_rmsnorm_ = nil;
             pso_gemv_f16_ = nil;
+            pso_gemm_f16_ = nil;
             pso_gemv_i8_ = nil;
             pso_gemv_i4_ = nil;
             pso_flash_attn_ = nil;
+            pso_paged_attn_ = nil;
             queue_ = nil;
             device_ = nil;
         }
@@ -1033,6 +1321,127 @@ public:
         }
     }
 
+    void gemm_f16(const float* a, const MatrixF16& w, float* c, int64_t m) override {
+        if (m <= 0 || w.rows <= 0 || w.cols <= 0) return;
+        if (m == 1) {
+            gemv_f16(a, w, c);
+            return;
+        }
+        @autoreleasepool {
+            const size_t a_bytes = static_cast<size_t>(m * w.cols) * sizeof(float);
+            const size_t c_bytes = static_cast<size_t>(m * w.rows) * sizeof(float);
+            const float zero_f = 0.0f;
+            id<MTLBuffer> ba = [device_ newBufferWithBytes:a length:a_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bw = get_or_upload_cached(w.cache_id, 0, w.data.data(), w.nbytes());
+            id<MTLBuffer> bd = [device_ newBufferWithBytes:&zero_f length:sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bc = [device_ newBufferWithLength:c_bytes options:MTLResourceStorageModeShared];
+
+            GemmF16ParamsCPU params{
+                static_cast<uint32_t>(m),
+                static_cast<uint32_t>(w.rows),
+                static_cast<uint32_t>(w.cols),
+                0u,
+                0u,
+                0u,
+            };
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_gemm_f16_];
+            [enc setBuffer:ba offset:0 atIndex:0];
+            [enc setBuffer:bw offset:0 atIndex:1];
+            [enc setBuffer:bd offset:0 atIndex:2];
+            [enc setBuffer:bc offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+
+            const NSUInteger tg_x = static_cast<NSUInteger>((w.rows + 31) / 32);
+            const NSUInteger tg_y = static_cast<NSUInteger>((m + 31) / 32);
+            [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            std::memcpy(c, [bc contents], c_bytes);
+        }
+    }
+
+    void paged_attention_causal(const float* q,
+                                const float* k_pool,
+                                const float* v_pool,
+                                const int32_t* block_table,
+                                float* out,
+                                int64_t seq_q,
+                                int64_t context_len,
+                                int64_t num_layers,
+                                int64_t layer_idx,
+                                int64_t block_size,
+                                int64_t num_q_heads,
+                                int64_t num_kv_heads,
+                                int64_t head_dim,
+                                int64_t query_pos_offset) override {
+        if (seq_q <= 0 || context_len <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+            head_dim <= 0 || block_size <= 0) {
+            return;
+        }
+        if (head_dim > 256) {
+            cpu_fallback_->paged_attention_causal(
+                q, k_pool, v_pool, block_table, out, seq_q, context_len,
+                num_layers, layer_idx, block_size, num_q_heads, num_kv_heads,
+                head_dim, query_pos_offset);
+            return;
+        }
+        @autoreleasepool {
+            const size_t q_bytes = static_cast<size_t>(seq_q * num_q_heads * head_dim) * sizeof(float);
+            const int64_t num_blks = (context_len + block_size - 1) / block_size;
+            int32_t max_blk = 0;
+            for (int64_t i = 0; i < num_blks; ++i) {
+                if (block_table[i] > max_blk) max_blk = block_table[i];
+            }
+            const size_t kv_dim = static_cast<size_t>(num_kv_heads * head_dim);
+            const size_t block_floats = static_cast<size_t>(num_layers * block_size) * kv_dim;
+            const size_t pool_bytes = static_cast<size_t>(max_blk + 1) * block_floats * sizeof(float);
+            const size_t bt_bytes = static_cast<size_t>(num_blks) * sizeof(int32_t);
+
+            id<MTLBuffer> bq = [device_ newBufferWithBytes:q length:q_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bk = [device_ newBufferWithBytes:k_pool length:pool_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bv = [device_ newBufferWithBytes:v_pool length:pool_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bbt = [device_ newBufferWithBytes:block_table length:bt_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [device_ newBufferWithLength:q_bytes options:MTLResourceStorageModeShared];
+
+            PagedAttnParamsCPU params{
+                static_cast<int32_t>(seq_q),
+                static_cast<int32_t>(context_len),
+                static_cast<uint32_t>(num_layers),
+                static_cast<uint32_t>(layer_idx),
+                static_cast<uint32_t>(block_size),
+                static_cast<uint32_t>(num_q_heads),
+                static_cast<uint32_t>(num_kv_heads),
+                static_cast<uint32_t>(head_dim),
+                static_cast<int32_t>(query_pos_offset),
+                1.0f / std::sqrt(static_cast<float>(head_dim)),
+            };
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_paged_attn_];
+            [enc setBuffer:bq offset:0 atIndex:0];
+            [enc setBuffer:bk offset:0 atIndex:1];
+            [enc setBuffer:bv offset:0 atIndex:2];
+            [enc setBuffer:bbt offset:0 atIndex:3];
+            [enc setBuffer:bo offset:0 atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(num_q_heads),
+                                                  static_cast<NSUInteger>(seq_q), 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            std::memcpy(out, [bo contents], q_bytes);
+        }
+    }
+
 private:
     static constexpr size_t kMaxCachedBuffers = 512;
 
@@ -1066,9 +1475,11 @@ private:
     id<MTLCommandQueue> queue_ = nil;
     id<MTLComputePipelineState> pso_rmsnorm_ = nil;
     id<MTLComputePipelineState> pso_gemv_f16_ = nil;
+    id<MTLComputePipelineState> pso_gemm_f16_ = nil;
     id<MTLComputePipelineState> pso_gemv_i8_ = nil;
     id<MTLComputePipelineState> pso_gemv_i4_ = nil;
     id<MTLComputePipelineState> pso_flash_attn_ = nil;
+    id<MTLComputePipelineState> pso_paged_attn_ = nil;
     std::unique_ptr<ComputeBackend> cpu_fallback_;
     DeviceCapabilities caps_;
 
@@ -1162,10 +1573,14 @@ struct MetalResidentEngine::Impl {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
     id<MTLComputePipelineState> pso_gemv = nil;
+    id<MTLComputePipelineState> pso_gemm_f16 = nil;
     id<MTLComputePipelineState> pso_copy = nil;
     id<MTLComputePipelineState> pso_rope = nil;
+    id<MTLComputePipelineState> pso_rope_batch = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_decode_attn = nil;
+    id<MTLComputePipelineState> pso_flash_attn = nil;
+    id<MTLComputePipelineState> pso_paged_attn = nil;
 
     std::vector<GpuLayer> layers;
     id<MTLBuffer> final_norm = nil;
@@ -1203,17 +1618,22 @@ struct MetalResidentEngine::Impl {
             if (!queue || !lib) throw std::runtime_error("Failed to compile infercore MSL library");
 
             pso_rmsnorm = make_pipeline(device, lib, @"rmsnorm_f32");
+            pso_gemm_f16 = make_pipeline(device, lib, @"gemm_f16_simdgroup");
             pso_copy = make_pipeline(device, lib, @"copy_slice_f32");
             pso_rope = make_pipeline(device, lib, @"rope_inplace_f32");
+            pso_rope_batch = make_pipeline(device, lib, @"rope_batch_inplace_f32");
             pso_swiglu = make_pipeline(device, lib, @"swiglu_inplace_f32");
             pso_decode_attn = make_pipeline(device, lib, @"decode_gqa_attention_f32");
+            pso_flash_attn = make_pipeline(device, lib, @"flash_attention_causal_f32");
+            pso_paged_attn = make_pipeline(device, lib, @"paged_gqa_attention_causal_f32");
             switch (precision) {
                 case WeightPrecision::F32_AMX: pso_gemv = make_pipeline(device, lib, @"gemv_f32_fused"); break;
                 case WeightPrecision::F16:     pso_gemv = make_pipeline(device, lib, @"gemv_f16_fused"); break;
                 case WeightPrecision::I8_G32:  pso_gemv = make_pipeline(device, lib, @"gemv_i8_fused");  break;
                 case WeightPrecision::I4_G32:  pso_gemv = make_pipeline(device, lib, @"gemv_i4_fused");  break;
             }
-            if (!pso_rmsnorm || !pso_gemv || !pso_copy || !pso_rope || !pso_swiglu || !pso_decode_attn) {
+            if (!pso_rmsnorm || !pso_gemv || !pso_gemm_f16 || !pso_copy || !pso_rope ||
+                !pso_rope_batch || !pso_swiglu || !pso_decode_attn || !pso_flash_attn || !pso_paged_attn) {
                 throw std::runtime_error("Failed to create MetalResidentEngine compute pipelines");
             }
 
@@ -1554,23 +1974,178 @@ void MetalResidentEngine::forward_prefill(std::span<const int32_t> tokens,
         }
 
         constexpr int64_t kChunk = 64;
-        for (int64_t c0 = 0; c0 < S; c0 += kChunk) {
-            const int64_t c1 = std::min<int64_t>(S, c0 + kChunk);
-            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (int64_t t = c0; t < c1; ++t) {
-                CopyParamsCPU cp{static_cast<uint32_t>(t * static_cast<int64_t>(H)), static_cast<uint32_t>(H)};
-                [enc setComputePipelineState:impl_->pso_copy];
-                [enc setBuffer:prompt_emb offset:0 atIndex:0];
-                [enc setBuffer:impl_->h_buf offset:0 atIndex:1];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(H, 256), 1, 1)];
+        if (S > 1 && impl_->precision == WeightPrecision::F16) {
+            // Tiled simdgroup_matrix_multiply_accumulate FP16 batched prefill!
+            const size_t Q = static_cast<size_t>(cfg.q_dim());
+            const size_t KV = static_cast<size_t>(cfg.kv_dim());
+            const size_t I = static_cast<size_t>(cfg.intermediate_size);
+            const uint32_t layer_stride = static_cast<uint32_t>(impl_->max_seq_len) * static_cast<uint32_t>(KV);
+            const uint32_t half_d = static_cast<uint32_t>(cfg.head_dim / 2);
+            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+            const size_t max_c = static_cast<size_t>(std::min<int64_t>(S, kChunk));
 
-                impl_->encode_token_step(enc, start_pos + t, /*compute_logits=*/(t == S - 1));
+            id<MTLBuffer> h_b = [impl_->device newBufferWithLength:max_c * H * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> norm_b = [impl_->device newBufferWithLength:max_c * H * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> q_b = [impl_->device newBufferWithLength:max_c * Q * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> attn_b = [impl_->device newBufferWithLength:max_c * Q * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gate_b = [impl_->device newBufferWithLength:max_c * I * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> up_b = [impl_->device newBufferWithLength:max_c * I * sizeof(float) options:MTLResourceStorageModeShared];
+
+            auto encode_gemm = [&](id<MTLComputeCommandEncoder> enc,
+                                   id<MTLBuffer> a_buf,
+                                   const GpuWeight& w,
+                                   id<MTLBuffer> bias,
+                                   bool has_bias,
+                                   bool add_res,
+                                   id<MTLBuffer> c_buf,
+                                   uint32_t m_rows,
+                                   uint32_t c_offset_elems = 0u) {
+                GemmF16ParamsCPU gp{m_rows, w.rows, w.cols, has_bias ? 1u : 0u, add_res ? 1u : 0u, c_offset_elems};
+                [enc setComputePipelineState:impl_->pso_gemm_f16];
+                [enc setBuffer:a_buf offset:0 atIndex:0];
+                [enc setBuffer:w.data offset:0 atIndex:1];
+                [enc setBuffer:(has_bias && bias ? bias : impl_->dummy_bias) offset:0 atIndex:2];
+                [enc setBuffer:c_buf offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                const NSUInteger tg_x = static_cast<NSUInteger>((w.rows + 31u) / 32u);
+                const NSUInteger tg_y = static_cast<NSUInteger>((m_rows + 31u) / 32u);
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+
+            for (int64_t c0 = 0; c0 < S; c0 += kChunk) {
+                const int64_t c1 = std::min<int64_t>(S, c0 + kChunk);
+                const uint32_t C = static_cast<uint32_t>(c1 - c0);
+                std::memcpy([h_b contents], emb_dst + c0 * static_cast<int64_t>(H),
+                            static_cast<size_t>(C) * H * sizeof(float));
+
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                const NSUInteger rms_tg = std::min<NSUInteger>(256, impl_->pso_rmsnorm.maxTotalThreadsPerThreadgroup);
+                for (size_t l = 0; l < impl_->layers.size(); ++l) {
+                    const GpuLayer& gl = impl_->layers[l];
+                    const uint32_t layer_kv_base = static_cast<uint32_t>(l) * layer_stride;
+                    const uint32_t chunk_kv_offset =
+                        layer_kv_base + static_cast<uint32_t>(start_pos + c0) * static_cast<uint32_t>(KV);
+
+                    // 1. Batched pre-attention RMSNorm
+                    {
+                        RmsNormParamsCPU rp{static_cast<uint32_t>(H), cfg.rms_norm_eps};
+                        [enc setComputePipelineState:impl_->pso_rmsnorm];
+                        [enc setBuffer:h_b offset:0 atIndex:0];
+                        [enc setBuffer:gl.input_norm offset:0 atIndex:1];
+                        [enc setBuffer:norm_b offset:0 atIndex:2];
+                        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                    }
+
+                    // 2. Batched simdgroup_matrix FP16 Q, K, V GEMMs (K/V write directly into KV cache!)
+                    encode_gemm(enc, norm_b, gl.q_w, gl.q_b, gl.has_q_b, false, q_b, C, 0u);
+                    encode_gemm(enc, norm_b, gl.k_w, gl.k_b, gl.has_k_b, false, impl_->k_cache_buf, C, chunk_kv_offset);
+                    encode_gemm(enc, norm_b, gl.v_w, gl.v_b, gl.has_v_b, false, impl_->v_cache_buf, C, chunk_kv_offset);
+
+                    // 3. Batched NeoX RoPE on Q and K[start_pos + c0 .. start_pos + c1)
+                    {
+                        RopeBatchParamsCPU rq{C, static_cast<uint32_t>(cfg.num_attention_heads),
+                                              static_cast<uint32_t>(cfg.head_dim), 0u, static_cast<int32_t>(start_pos + c0)};
+                        [enc setComputePipelineState:impl_->pso_rope_batch];
+                        [enc setBuffer:q_b offset:0 atIndex:0];
+                        [enc setBuffer:impl_->rope_inv_freq offset:0 atIndex:1];
+                        [enc setBytes:&rq length:sizeof(rq) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(half_d, static_cast<NSUInteger>(cfg.num_attention_heads), C)
+                            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(half_d, 32), 1, 1)];
+
+                        RopeBatchParamsCPU rk{C, static_cast<uint32_t>(cfg.num_key_value_heads),
+                                              static_cast<uint32_t>(cfg.head_dim), chunk_kv_offset,
+                                              static_cast<int32_t>(start_pos + c0)};
+                        [enc setBuffer:impl_->k_cache_buf offset:0 atIndex:0];
+                        [enc setBytes:&rk length:sizeof(rk) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(half_d, static_cast<NSUInteger>(cfg.num_key_value_heads), C)
+                            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(half_d, 32), 1, 1)];
+                    }
+
+                    // 4. Batched FlashAttention-2 causal over [0 .. start_pos + c1)
+                    {
+                        FlashAttnParamsCPU fp{
+                            static_cast<int32_t>(C),
+                            static_cast<int32_t>(start_pos + c1),
+                            static_cast<uint32_t>(cfg.num_attention_heads),
+                            static_cast<uint32_t>(cfg.num_key_value_heads),
+                            static_cast<uint32_t>(cfg.head_dim),
+                            static_cast<int32_t>(start_pos + c0),
+                            attn_scale,
+                        };
+                        [enc setComputePipelineState:impl_->pso_flash_attn];
+                        [enc setBuffer:q_b offset:0 atIndex:0];
+                        [enc setBuffer:impl_->k_cache_buf offset:static_cast<NSUInteger>(layer_kv_base) * sizeof(float) atIndex:1];
+                        [enc setBuffer:impl_->v_cache_buf offset:static_cast<NSUInteger>(layer_kv_base) * sizeof(float) atIndex:2];
+                        [enc setBuffer:attn_b offset:0 atIndex:3];
+                        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(cfg.num_attention_heads), C, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+
+                    // 5. Batched O GEMM with fused residual add into h_b
+                    encode_gemm(enc, attn_b, gl.o_w, nil, false, /*add_res=*/true, h_b, C, 0u);
+
+                    // 6. Batched post-attn RMSNorm + SwiGLU MLP GEMMs with fused residual add
+                    {
+                        RmsNormParamsCPU rp{static_cast<uint32_t>(H), cfg.rms_norm_eps};
+                        [enc setComputePipelineState:impl_->pso_rmsnorm];
+                        [enc setBuffer:h_b offset:0 atIndex:0];
+                        [enc setBuffer:gl.post_attn_norm offset:0 atIndex:1];
+                        [enc setBuffer:norm_b offset:0 atIndex:2];
+                        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(rms_tg, 1, 1)];
+                    }
+                    encode_gemm(enc, norm_b, gl.gate_w, nil, false, false, gate_b, C, 0u);
+                    encode_gemm(enc, norm_b, gl.up_w, nil, false, false, up_b, C, 0u);
+                    {
+                        const uint32_t sw_elems = C * static_cast<uint32_t>(I);
+                        [enc setComputePipelineState:impl_->pso_swiglu];
+                        [enc setBuffer:gate_b offset:0 atIndex:0];
+                        [enc setBuffer:up_b offset:0 atIndex:1];
+                        [enc setBytes:&sw_elems length:sizeof(sw_elems) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(sw_elems, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    encode_gemm(enc, gate_b, gl.down_w, nil, false, /*add_res=*/true, h_b, C, 0u);
+                }
+
+                if (c1 == S) {
+                    CopyParamsCPU cp{static_cast<uint32_t>((C - 1u) * static_cast<uint32_t>(H)), static_cast<uint32_t>(H)};
+                    [enc setComputePipelineState:impl_->pso_copy];
+                    [enc setBuffer:h_b offset:0 atIndex:0];
+                    [enc setBuffer:impl_->h_buf offset:0 atIndex:1];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(H, 256), 1, 1)];
+
+                    impl_->encode_rmsnorm(enc, impl_->h_buf, impl_->final_norm, impl_->norm_buf);
+                    impl_->encode_gemv(enc, impl_->norm_buf, impl_->lm_head, nil, false, false, impl_->logits_buf, 0u);
+                }
+
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+        } else {
+            for (int64_t c0 = 0; c0 < S; c0 += kChunk) {
+                const int64_t c1 = std::min<int64_t>(S, c0 + kChunk);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (int64_t t = c0; t < c1; ++t) {
+                    CopyParamsCPU cp{static_cast<uint32_t>(t * static_cast<int64_t>(H)), static_cast<uint32_t>(H)};
+                    [enc setComputePipelineState:impl_->pso_copy];
+                    [enc setBuffer:prompt_emb offset:0 atIndex:0];
+                    [enc setBuffer:impl_->h_buf offset:0 atIndex:1];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(H, 256), 1, 1)];
+
+                    impl_->encode_token_step(enc, start_pos + t, /*compute_logits=*/(t == S - 1));
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
         }
 
         last_logits_out.resize(static_cast<size_t>(cfg.vocab_size));
@@ -1630,11 +2205,16 @@ std::unique_ptr<ComputeBackend> create_metal_backend() {
 
         auto pso_rms = make_pipeline(device, lib, @"rmsnorm_f32");
         auto pso_f16 = make_pipeline(device, lib, @"gemv_f16");
+        auto pso_gemm_f16 = make_pipeline(device, lib, @"gemm_f16_simdgroup");
         auto pso_i8 = make_pipeline(device, lib, @"gemv_i8_group");
         auto pso_i4 = make_pipeline(device, lib, @"gemv_i4_group");
         auto pso_fa = make_pipeline(device, lib, @"flash_attention_causal_f32");
-        if (!pso_rms || !pso_f16 || !pso_i8 || !pso_i4 || !pso_fa) return nullptr;
-        return std::make_unique<MetalBackend>(device, queue, pso_rms, pso_f16, pso_i8, pso_i4, pso_fa);
+        auto pso_paged = make_pipeline(device, lib, @"paged_gqa_attention_causal_f32");
+        if (!pso_rms || !pso_f16 || !pso_gemm_f16 || !pso_i8 || !pso_i4 || !pso_fa || !pso_paged) {
+            return nullptr;
+        }
+        return std::make_unique<MetalBackend>(
+            device, queue, pso_rms, pso_f16, pso_gemm_f16, pso_i8, pso_i4, pso_fa, pso_paged);
     }
 }
 

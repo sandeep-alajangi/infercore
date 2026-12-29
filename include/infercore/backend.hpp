@@ -85,7 +85,13 @@ struct MatrixF16 {
 [[nodiscard]] std::vector<float> dequantize_matrix_i8(const QuantizedMatrixI8& q);
 [[nodiscard]] std::vector<float> dequantize_matrix_i4(const QuantizedMatrixI4& q);
 
-/// Abstract hardware compute backend (CPU Accelerate AMX+NEON, Apple Metal MSL, CUDA).
+/// Vertical row-concatenation helpers for Fused QKV and Fused Gate+Up projections.
+/// Preserves exact per-row quantized weights and group scales with zero precision loss.
+[[nodiscard]] MatrixF16 concat_f16_rows(std::span<const MatrixF16> parts);
+[[nodiscard]] QuantizedMatrixI8 concat_i8_rows(std::span<const QuantizedMatrixI8> parts);
+[[nodiscard]] QuantizedMatrixI4 concat_i4_rows(std::span<const QuantizedMatrixI4> parts);
+
+/// Abstract hardware compute backend (CPU AVX2/AMX+NEON, Apple Metal MSL, CUDA).
 class ComputeBackend {
 public:
     virtual ~ComputeBackend() = default;
@@ -118,6 +124,27 @@ public:
     /// Group-wise INT4 packed quantized GEMV: y[N] = dequant(W_q4[N, K]) @ x[K].
     virtual void gemv_i4(const float* x, const QuantizedMatrixI4& w, float* y) = 0;
 
+    /// Batched FP16-weight / FP32-activation prefill GEMM: C[M, N] = A[M, K] @ W_f16[N, K]^T.
+    virtual void gemm_f16(const float* a, const MatrixF16& w, float* c, int64_t m) {
+        for (int64_t r = 0; r < m; ++r) {
+            gemv_f16(a + r * w.cols, w, c + r * w.rows);
+        }
+    }
+
+    /// Batched group-wise INT8 prefill GEMM: C[M, N] = A[M, K] @ dequant(W_q8[N, K])^T.
+    virtual void gemm_i8(const float* a, const QuantizedMatrixI8& w, float* c, int64_t m) {
+        for (int64_t r = 0; r < m; ++r) {
+            gemv_i8(a + r * w.cols, w, c + r * w.rows);
+        }
+    }
+
+    /// Batched group-wise INT4 prefill GEMM: C[M, N] = A[M, K] @ dequant(W_q4[N, K])^T.
+    virtual void gemm_i4(const float* a, const QuantizedMatrixI4& w, float* c, int64_t m) {
+        for (int64_t r = 0; r < m; ++r) {
+            gemv_i4(a + r * w.cols, w, c + r * w.rows);
+        }
+    }
+
     /// Tiled online-softmax FlashAttention-2 with Grouped-Query Attention (GQA) and causal mask.
     ///
     /// Shapes (contiguous row-major):
@@ -142,11 +169,30 @@ public:
                                         int64_t head_dim,
                                         int64_t query_pos_offset = 0) = 0;
 
+    /// Online-softmax causal GQA attention directly over PagedKVCache physical block tables.
+    /// Zero gather copy: reads K/V from `k_pool`/`v_pool` using layout:
+    ///   offset(phys_block, layer_idx, slot) = ((phys_block * num_layers + layer_idx) * block_size + slot) * kv_dim
+    /// where `phys_block = block_table[kv_pos / block_size]` and `slot = kv_pos % block_size`.
+    virtual void paged_attention_causal(const float* q,
+                                        const float* k_pool,
+                                        const float* v_pool,
+                                        const int32_t* block_table,
+                                        float* out,
+                                        int64_t seq_q,
+                                        int64_t context_len,
+                                        int64_t num_layers,
+                                        int64_t layer_idx,
+                                        int64_t block_size,
+                                        int64_t num_q_heads,
+                                        int64_t num_kv_heads,
+                                        int64_t head_dim,
+                                        int64_t query_pos_offset = 0) = 0;
+
     /// Optional hook for GPU backends to release cached persistent weight buffers.
     virtual void clear_buffer_cache() {}
 };
 
-/// Create the CPU backend (Apple Accelerate AMX + ARM64 NEON + multithreaded kernels).
+/// Create the CPU backend (Apple Accelerate AMX + ARM64 NEON / x86_64 AVX2+FMA multithreaded kernels).
 [[nodiscard]] std::unique_ptr<ComputeBackend> create_cpu_backend(int num_threads = 0);
 
 /// Create the runtime-compiled Apple Metal MSL GPU backend.

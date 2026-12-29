@@ -343,11 +343,18 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
 }
 
 void ContinuousBatchScheduler::release_request_resources(InferenceRequest& req) {
-    // Insert full prompt + generated tokens into RadixPrefixCache for future reuse!
+    // Insert only KV-populated tokens (prompt + generated[0..G-2], i.e. bt.num_tokens) into
+    // RadixPrefixCache! The final emitted token was never fed back through forward_token so its
+    // KV slot does not exist in PagedKVCache.
     if (config_.enable_prefix_cache && radix_cache_ != nullptr && kv_cache_.has_sequence(req.id)) {
+        const auto& bt = kv_cache_.block_table(req.id);
         std::vector<int32_t> full_seq = req.prompt_tokens;
         full_seq.insert(full_seq.end(), req.output_tokens.begin(), req.output_tokens.end());
-        radix_cache_->insert_prefix(full_seq, kv_cache_.block_table(req.id).blocks);
+        const size_t populated = static_cast<size_t>(std::max<int64_t>(0, bt.num_tokens));
+        if (full_seq.size() > populated) {
+            full_seq.resize(populated);
+        }
+        radix_cache_->insert_prefix(full_seq, bt.blocks);
     }
     if (radix_cache_ != nullptr && req.pinned_prefix_handle != kInvalidRadixHandle) {
         radix_cache_->unpin(req.pinned_prefix_handle);

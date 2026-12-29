@@ -81,10 +81,12 @@ std::string to_lower_ascii(std::string_view s) {
 
 InferzHttpServer::InferzHttpServer(SnapshotProvider snapshot_provider,
                                    CompletionHandler completion_handler,
-                                   PerfettoTracer* tracer)
+                                   PerfettoTracer* tracer,
+                                   size_t num_workers)
     : snapshot_provider_(std::move(snapshot_provider)),
       completion_handler_(std::move(completion_handler)),
-      tracer_(tracer) {}
+      tracer_(tracer),
+      num_workers_(std::max<size_t>(1, num_workers)) {}
 
 InferzHttpServer::~InferzHttpServer() {
     stop();
@@ -125,11 +127,21 @@ void InferzHttpServer::start(const std::string& host, uint16_t port) {
         bound_port_.store(ntohs(bound.sin_port), std::memory_order_release);
     }
 
-    if (::listen(listen_fd_, 64) != 0) {
+    if (::listen(listen_fd_, 128) != 0) {
         const std::string err = std::strerror(errno);
         ::close(listen_fd_);
         listen_fd_ = -1;
         throw std::runtime_error("listen() failed: " + err);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(conn_mu_);
+        workers_stop_ = false;
+        conn_queue_.clear();
+    }
+    workers_.reserve(num_workers_);
+    for (size_t i = 0; i < num_workers_; ++i) {
+        workers_.emplace_back([this]() { worker_loop(); });
     }
 
     stop_requested_.store(false, std::memory_order_release);
@@ -141,6 +153,22 @@ void InferzHttpServer::stop() {
     stop_requested_.store(true, std::memory_order_release);
     if (server_thread_.joinable()) {
         server_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(conn_mu_);
+        workers_stop_ = true;
+    }
+    conn_cv_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+    {
+        std::lock_guard<std::mutex> lock(conn_mu_);
+        while (!conn_queue_.empty()) {
+            ::close(conn_queue_.front());
+            conn_queue_.pop_front();
+        }
     }
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -163,6 +191,24 @@ void InferzHttpServer::serve_loop() {
         const int client_fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
         if (client_fd < 0) continue;
 
+        {
+            std::lock_guard<std::mutex> lock(conn_mu_);
+            conn_queue_.push_back(client_fd);
+        }
+        conn_cv_.notify_one();
+    }
+}
+
+void InferzHttpServer::worker_loop() {
+    while (true) {
+        int client_fd = -1;
+        {
+            std::unique_lock<std::mutex> lock(conn_mu_);
+            conn_cv_.wait(lock, [this]() { return workers_stop_ || !conn_queue_.empty(); });
+            if (workers_stop_ && conn_queue_.empty()) return;
+            client_fd = conn_queue_.front();
+            conn_queue_.pop_front();
+        }
         handle_client(client_fd);
         ::close(client_fd);
     }
@@ -301,6 +347,11 @@ void InferzHttpServer::handle_client(int client_fd) {
             CompletionRequest creq;
             if (req_json.contains("model")) creq.model = req_json.at("model").as_string();
             if (req_json.contains("prompt")) creq.prompt = req_json.at("prompt").as_string();
+            if (req_json.contains("prompt_tokens")) {
+                for (const auto& tv : req_json.at("prompt_tokens").as_array()) {
+                    creq.prompt_tokens.push_back(static_cast<int32_t>(tv.as_int()));
+                }
+            }
             if (req_json.contains("max_tokens")) {
                 creq.max_tokens = static_cast<int32_t>(req_json.at("max_tokens").as_int());
             }

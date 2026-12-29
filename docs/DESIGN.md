@@ -76,4 +76,22 @@ Tracks per-request TTFT, mean TPOT, per-step inter-token latency (ITL P99), and 
 
 * **`SpscRingBuffer<TraceEvent, 16384>`**: Fixed-size POD trace spans pushed wait-free on the hot inference thread and drained by a dedicated background consumer thread into a bounded circular buffer serialized as standard Chrome/Perfetto JSON (`/trace.json`).
 * **Roofline Bottleneck Classifier**: Diagnoses every serving window into one of four actionable states — `kKvCapacityBound`, `kHostSchedulerBound`, `kMemoryBandwidthBound`, or `kComputeBound` — using live FLOPs, bytes moved, host scheduling fraction, and KV pool utilization.
-* **POSIX `/inferz` HTTP/1.1 Server**: Zero-dependency `poll()`-driven TCP server exposing `/healthz`, `/inferz` (live HTML profiling dashboard), `/inferz.json`, `/trace.json`, and OpenAI-compatible `POST /v1/completions`.
+* **POSIX `/inferz` HTTP/1.1 Server**: Zero-dependency `poll()`-driven TCP server with a bounded multi-threaded worker pool (`num_workers = 8`) exposing `/healthz`, `/inferz` (live HTML profiling dashboard), `/inferz.json`, `/trace.json`, and concurrent OpenAI-compatible `POST /v1/completions` (supporting both string `"prompt"` and exact `"prompt_tokens"`).
+
+---
+
+## 7. Production Roadmap Extensions (`src/backends/`, `src/core/{engine,serving,speculative}.cpp`)
+
+### Batched Prefill GEMM (`ComputeBackend::gemm_f16/i8/i4` & Metal `simdgroup_matrix`)
+* **CPU (`src/backends/cpu_backend.cpp`)**: Implements `MR=4` register-blocked multi-token prefill GEMMs across F32, FP16 (AVX2+F16C `_mm256_cvtph_ps` / NEON `vcvt_f32_f16`), INT8, and INT4, loading and dequantizing each weight row once across 4 prompt tokens simultaneously.
+* **Apple Metal (`src/backends/metal_backend.mm`)**: Adds `gemm_f16_simdgroup` (32×32 output tiles, 4 SIMD-groups, `simdgroup_half8x8` + `simdgroup_float8x8` `simdgroup_multiply_accumulate`, bounds-checked threadgroup staging epilogue) and wires `MetalResidentEngine::forward_prefill` to execute batched FP16 prefill chunks + `rope_batch_inplace_f32` + `flash_attention_causal_f32`.
+* **NVIDIA CUDA (`backends/cuda/cuda_kernels.cu`)**: Adds 16×16 shared-memory tiled `gemm_f16_tiled_kernel` and fused epilogue `gemv_f16_fused_kernel`.
+
+### Live Batched Continuous Serving on `PagedKVCache` + Radix Reuse
+* **Paged Attention Kernels**: `ComputeBackend::paged_attention_causal` (CPU SIMD, Metal MSL `paged_gqa_attention_causal_f32`, and CUDA `paged_gqa_attention_causal_f32_kernel`) executes online-softmax causal GQA directly over physical `PagedKVCache` block tables with zero gather copy for both decode (`seq_q = 1`) and chunked prefill (`seq_q > 1`).
+* **Mixed Batch Execution (`AcceleratedEngine::forward_mixed_batch_paged`)**: Packs all active decode tokens and prefill chunks from a `ScheduledBatch` into one shared activation batch so linear weights stream from DRAM once across all concurrent users, while writing K/V through `PagedKVCache::write_kv` (preserving CoW isolation) and reading Radix-cached prefix blocks zero-copy.
+* **`ContinuousServingRuntime` (`src/core/serving.cpp`)**: Runs a dedicated background scheduler+executor thread fed by concurrent HTTP worker threads via a mutex/condvar ingress queue, committing completed KV-populated prefixes (`bt.num_tokens`) into `RadixPrefixCache` without exposing uncomputed tail slots.
+
+### Fused QKV + Gate/Up Projections & Exact Speculative Decoding
+* **Fused Projections (`enable_fused_projections = true`)**: Vertically stacks `[Q, K, V]` into `[Q + 2*KV, H]` and `[Gate, Up]` into `[2*I, H]` via `concat_f16_rows` / `concat_i8_rows` / `concat_i4_rows` with zero extra weight memory and bit-exact per-row quantization scales, eliminating redundant input loads and thread-pool dispatch barriers.
+* **Exact `SpeculativeDecoder` (`src/core/speculative.cpp`)**: Draft model proposes `K` candidate tokens auto-regressively; target verifies all `K + 1` positions in a single batched `forward_prefill_all_logits` pass. Supports deterministic greedy exact-match verification (100% token-for-token identical to target-only decode) and Leviathan et al. (2023) stochastic rejection sampling (`accept_prob = min(1, p(x)/q(x))`, residual resampling `norm(max(0, p - q))`, bonus token on full acceptance) with clean KV-cache rollback on both caches.

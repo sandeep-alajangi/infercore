@@ -122,3 +122,48 @@ Mixed 24-request workload arriving at 20 req/s (combining short chat turns, shar
 | **`sarathi_chunked` (Optimal)** | **128** | 515.30 ms | 898.22 ms | **29.03 ms** | **29.42 ms** | **29.42 ms** | **70.83%** | **7.23 req/s** |
 | `sarathi_chunked` | 256 | 361.81 ms | 608.58 ms | 37.40 ms | 47.34 ms | 47.34 ms | 45.83% | 5.21 req/s |
 | `sarathi_chunked` | 512 | 281.65 ms | 453.47 ms | 38.51 ms | 76.14 ms | 83.18 ms | 45.83% | 5.54 req/s |
+
+---
+
+## 6. Roadmap Extensions Benchmarks (`Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz · 15 GiB RAM`)
+
+> **Environment Separation Disclosure**: Sections 1–5 above were measured on **Apple M5 Pro** (real Qwen2.5-1.5B & Qwen2.5-7B weights) and remain untouched. Section 6 below was measured separately on **Linux x86_64 · 4-core Intel Xeon @ 2.30 GHz (AVX2/FMA/F16C) · 15 GiB RAM** (GCC 13.3, `-O3 -march=native`, `cpu_avx2_fma` backend, no NVIDIA or Apple Metal GPU) via `./build/release-native/infercore_ext_bench --out benchmarks/results/extensions_x86_64.json`. Raw artifact: [`benchmarks/results/extensions_x86_64.json`](../benchmarks/results/extensions_x86_64.json).
+
+### 6a. Batched Prefill GEMM (`64 × 4096 × 1536` Kernel & 64-Token E2E Prefill)
+
+| Precision / Workload | Token-by-Token Baseline | Batched Prefill (`MR=4` AVX2) | Speedup | Achieved Compute / Tok/s | Max Abs Err |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `gemm_f32` (`64 × 4096 × 1536`) | 43.25 ms | **12.53 ms** | **3.45×** | **64.26 GFLOP/s** | `3.58e-7` |
+| `gemm_f16` (`64 × 4096 × 1536`, F16C) | 18.15 ms | **6.14 ms** | **2.95×** | **131.05 GFLOP/s** | `3.58e-7` |
+| `gemm_i8` (`64 × 4096 × 1536`) | 24.00 ms | 26.78 ms | 0.90× | 30.07 GFLOP/s | `0.00` |
+| `gemm_i4` (`64 × 4096 × 1536`) | 35.91 ms | **32.43 ms** | **1.11×** | **24.83 GFLOP/s** | `0.00` |
+| E2E 64-tok Prefill (`8L H=512 I=1536` F16) | 378.51 ms | **48.50 ms** | **7.80×** | **1,319.67 tok/s** | `7.15e-7` |
+
+### 6b. Fused QKV + Gate/Up Projections (`8L H=512 I=1536`, 16-tok Prefill + 32-tok Decode)
+
+| Precision | Unfused Projections | Fused QKV + Gate/Up | Speedup | Max Abs Logit Err |
+| :--- | ---: | ---: | ---: | ---: |
+| **FP16 (`F16`)** | 263.15 ms | **177.81 ms** | **1.48×** | **`0.00`** (bit-exact) |
+| **INT4 (`I4_G32`)** | 286.74 ms | **205.00 ms** | **1.40×** | **`0.00`** (bit-exact) |
+
+### 6c. Live Concurrent Continuous Serving on `PagedKVCache` + Radix Prefix Reuse
+
+16 concurrent multi-user requests (`8L H=512 I=1536` FP16, 64-token shared system prompt + 16-token distinct suffix, 10 generated tokens each):
+
+| Serving Mode | Wall-Clock Time | Output Throughput | Speedup | Radix Hit Rate | Saved Prefill Tokens | Multi-Seq Batched Steps |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential Uncached (`ContiguousKVCache`) | 1,738.03 ms | 92.06 out-tok/s | 1.00× | 0.00% | 0 | 0 |
+| **Live `ContinuousServingRuntime` (`PagedKVCache` + Radix)** | **425.08 ms** | **376.40 out-tok/s** | **4.09×** | **75.29%** | **1,024** | **12** |
+
+### 6d. Exact Speculative Decoding (`16L H=512 I=2048` Target, `K=4`, 40 Generated Tokens)
+
+| Target vs Draft Configuration | Target-Only Decode | Speculative Decode | Speedup | Acceptance Rate | Target Forward Passes | Exact Greedy Match |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`16L` FP16 target vs `2L` FP16 draft (8:1 depth)** | 465.95 ms (83.70 tok/s) | **236.51 ms (164.90 tok/s)** | **1.97×** | 100.00% | **8** (vs 39) | ✅ |
+| `16L` FP32 target vs `16L` INT4 draft (same-depth) | 555.94 ms (70.15 tok/s) | 889.79 ms (43.83 tok/s) | 0.62× | 100.00% | 8 (vs 39) | ✅ |
+
+> **Roofline insight from 6d**: Exact speculative decoding accelerates wall-clock latency when draft per-token cost is a small fraction of target cost (`2L / 16L = 0.125`, yielding **1.97×** real speedup with 100% exact greedy token match). When an unaccelerated same-depth INT4 draft costs nearly as much per token as the target on 4 CPU cores, 4 draft steps + 1 batched verify exceeds target-only cost (`0.62×`). In addition, `test_extensions` verifies Leviathan et al. stochastic rejection sampling against the exact analytical marginal distribution across 600 trials (`max_bin_err = 0.0069`).
+
+### 6e. Cloud NVIDIA CUDA Audit Status
+
+[`backends/cuda/cuda_kernels.cu`](../backends/cuda/cuda_kernels.cu) (RMSNorm, FP16/INT4 GEMV, fused epilogue FP16 GEMV, 16×16 tiled FP16 prefill GEMM, FlashAttention-2, and PagedKVCache causal GQA attention) and [`cloud/run_cuda_bench.py`](../cloud/run_cuda_bench.py) have been audited and syntax-verified, and remain **ready-to-run on an actual 1×–4× NVIDIA A100/H100/L4 host** (this Linux VM has no NVIDIA GPU).
