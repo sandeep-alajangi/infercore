@@ -42,11 +42,97 @@ def apply_theme() -> None:
         "grid.linewidth": 0.8,
         "font.family": "DejaVu Sans",
         "font.size": 10,
-        "axes.titlesize": 12.5,
+        "axes.titlesize": 12.2,
         "axes.titleweight": "bold",
         "axes.spines.top": False,
         "axes.spines.right": False,
     })
+
+
+def plot_metal_before_after_and_7b(summary: dict, q7: dict, out_path: Path) -> None:
+    apply_theme()
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.5), dpi=220)
+    fig.patch.set_facecolor(BG)
+
+    # Left panel: Qwen2.5-1.5B Before (280 syncs/tok) vs After (1 MTLCommandBuffer/tok)
+    runs_15 = {(r["backend"], r["precision"]): r for r in summary["qwen2_5_1_5b_measured"]["runs"]}
+    precs = ["f16", "i8_g32", "i4_g32"]
+    labels_15 = ["FP16\n(3.09 GB)", "INT8 G32\n(1.74 GB)", "INT4 G32\n(0.97 GB)"]
+    before = [runs_15[("metal_msl_per_op_sync", p)]["decode_tok_per_sec"] for p in precs]
+    after = [runs_15[("metal_msl_single_cmdbuf", p)]["decode_tok_per_sec"] for p in precs]
+    cpu_15 = [runs_15[("cpu_accelerate_neon", p)]["decode_tok_per_sec"] for p in precs]
+
+    x = np.arange(len(precs))
+    w = 0.26
+    b_bef = ax1.bar(x - w, before, width=w, color=CORAL, label="BEFORE: Metal Per-Op Sync (280 waits/tok)", zorder=3)
+    b_cpu = ax1.bar(x, cpu_15, width=w, color=SLATE_BAR, label="CPU Accelerate + NEON (18T)", zorder=3)
+    b_aft = ax1.bar(x + w, after, width=w, color=EMERALD, label="AFTER: Metal Single-CmdBuf (1 wait/tok)", zorder=3)
+
+    for b in b_bef:
+        h = b.get_height()
+        ax1.text(b.get_x() + b.get_width() / 2, h + 2.2, f"{h:.1f}", ha="center", va="bottom",
+                 color=CORAL, fontsize=8.8, fontweight="bold")
+    for b in b_cpu:
+        h = b.get_height()
+        ax1.text(b.get_x() + b.get_width() / 2, h + 2.2, f"{h:.1f}", ha="center", va="bottom",
+                 color=MUTED, fontsize=8.5, fontweight="bold")
+    for i, b in enumerate(b_aft):
+        h = b.get_height()
+        sp = after[i] / before[i]
+        ax1.text(b.get_x() + b.get_width() / 2, h + 2.2, f"{h:.1f}\n({sp:.1f}×)", ha="center", va="bottom",
+                 color=EMERALD, fontsize=9.0, fontweight="bold")
+
+    ax1.set_title("Qwen2.5-1.5B: Eliminating 280 GPU Sync Barriers/Token", pad=14)
+    ax1.set_ylabel("Decode Throughput (tokens / sec)")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels_15, color=TEXT, fontsize=9.5)
+    ax1.set_ylim(0, 178)
+    ax1.grid(axis="y", zorder=0)
+    ax1.legend(loc="upper left", frameon=True, facecolor=CARD, edgecolor=BORDER, fontsize=8.3)
+
+    # Right panel: Real Qwen2.5-7B-Instruct (7.6B params, 4-shard 15.2 GB) on M5 Pro
+    runs_7 = {(r["backend"], r["precision"]): r for r in q7["runs"]}
+    labels_7 = ["FP16\n(14.14 GB)", "INT8 G32\n(7.95 GB)", "INT4 G32\n(4.42 GB)"]
+    cpu_7 = [runs_7[("cpu_accelerate_neon", p)]["decode_tok_per_sec"] for p in precs]
+    gpu_7 = [runs_7[("metal_msl_single_cmdbuf", p)]["decode_tok_per_sec"] for p in precs]
+    bw_7 = [runs_7[("metal_msl_single_cmdbuf", p)]["achieved_decode_gbps"] for p in precs]
+
+    w2 = 0.34
+    b7_c = ax2.bar(x - w2 / 2, cpu_7, width=w2, color=SLATE_BAR, label="CPU Accelerate + NEON (18T)", zorder=3)
+    b7_g = ax2.bar(x + w2 / 2, gpu_7, width=w2, color=CYAN, label="Metal Single-CmdBuf GPU (20-Core M5 Pro)", zorder=3)
+
+    for b in b7_c:
+        h = b.get_height()
+        ax2.text(b.get_x() + b.get_width() / 2, h + 1.0, f"{h:.1f}", ha="center", va="bottom",
+                 color=MUTED, fontsize=9.0, fontweight="bold")
+    for i, b in enumerate(b7_g):
+        h = b.get_height()
+        ax2.text(b.get_x() + b.get_width() / 2, h + 1.0, f"{h:.1f} tok/s\n({bw_7[i]:.0f} GB/s)", ha="center", va="bottom",
+                 color=CYAN, fontsize=8.8, fontweight="bold")
+
+    ax2.set_title("Qwen2.5-7B-Instruct (7.6B, 4-Shard mmap = 8.69 ms)", pad=14)
+    ax2.set_ylabel("Decode Throughput (tokens / sec)")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels_7, color=TEXT, fontsize=9.5)
+    ax2.set_ylim(0, 74)
+    ax2.grid(axis="y", zorder=0)
+    ax2.legend(loc="upper left", frameon=True, facecolor=CARD, edgecolor=BORDER, fontsize=8.5)
+
+    ax2.text(
+        0.34, 0.77,
+        f"FP16 BW: {bw_7[0]:.1f} GB/s (~96% of 273 GB/s peak)\n"
+        f"INT4 7.6B: {gpu_7[2]:.1f} tok/s (20.4 ms) in 4.42 GB",
+        transform=ax2.transAxes,
+        ha="center", va="top", fontsize=8.0, color=AMBER, fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor=CARD, edgecolor=AMBER, lw=0.9),
+    )
+
+    fig.suptitle("infercore — Single-Command-Buffer Metal GPU Optimization & 1.5B → 7.6B Scaling (Apple M5 Pro)",
+                 fontsize=13.5, fontweight="bold", color=TEXT, y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220, facecolor=BG)
+    plt.close(fig)
 
 
 def plot_roofline_decode(summary: dict, out_path: Path) -> None:
@@ -63,44 +149,32 @@ def plot_roofline_decode(summary: dict, out_path: Path) -> None:
     cpu_vals = [by_key[("cpu_accelerate_neon", p)]["decode_tok_per_sec"] for p in precs]
     gpu_vals = [
         0.0,
-        by_key[("metal_msl_gpu", "f16")]["decode_tok_per_sec"],
-        by_key[("metal_msl_gpu", "i8_g32")]["decode_tok_per_sec"],
-        by_key[("metal_msl_gpu", "i4_g32")]["decode_tok_per_sec"],
+        by_key[("metal_msl_single_cmdbuf", "f16")]["decode_tok_per_sec"],
+        by_key[("metal_msl_single_cmdbuf", "i8_g32")]["decode_tok_per_sec"],
+        by_key[("metal_msl_single_cmdbuf", "i4_g32")]["decode_tok_per_sec"],
     ]
 
     x = np.arange(len(labels))
     w = 0.36
     bars_cpu = ax1.bar(x - w / 2, cpu_vals, width=w, color=CYAN, edgecolor="none", label="CPU Accelerate AMX + NEON (18T)", zorder=3)
-    bars_gpu = ax1.bar(x[1:] + w / 2, gpu_vals[1:], width=w, color=VIOLET, edgecolor="none", label="Metal MSL GPU (per-op sync)", zorder=3)
+    bars_gpu = ax1.bar(x[1:] + w / 2, gpu_vals[1:], width=w, color=EMERALD, edgecolor="none", label="Metal MSL GPU (Single-CmdBuf, 1 sync/tok)", zorder=3)
 
     for b in bars_cpu:
         h = b.get_height()
-        ax1.text(b.get_x() + b.get_width() / 2, h + 1.0, f"{h:.1f}", ha="center", va="bottom",
-                 color=CYAN, fontsize=9.5, fontweight="bold")
+        ax1.text(b.get_x() + b.get_width() / 2, h + 2.2, f"{h:.1f}", ha="center", va="bottom",
+                 color=CYAN, fontsize=9.2, fontweight="bold")
     for b in bars_gpu:
         h = b.get_height()
-        ax1.text(b.get_x() + b.get_width() / 2, h + 1.0, f"{h:.1f}", ha="center", va="bottom",
-                 color=VIOLET, fontsize=9.5, fontweight="bold")
+        ax1.text(b.get_x() + b.get_width() / 2, h + 2.2, f"{h:.1f}", ha="center", va="bottom",
+                 color=EMERALD, fontsize=9.4, fontweight="bold")
 
     ax1.set_title("Qwen2.5-1.5B-Instruct Real Decode Speed (Apple M5 Pro)", pad=14)
     ax1.set_ylabel("Decode Throughput (tokens / sec)")
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, color=TEXT, fontsize=9.5)
-    ax1.set_ylim(0, 62)
+    ax1.set_ylim(0, 168)
     ax1.grid(axis="y", zorder=0)
     ax1.legend(loc="upper left", frameon=True, facecolor=CARD, edgecolor=BORDER, fontsize=8.6)
-
-    # Callout cleanly in upper-right space explaining Metal per-op sync bottleneck
-    ax1.annotate(
-        "Per-op waitUntilCompleted\n(~280 syncs/tok -> kHostSchedulerBound)",
-        xy=(2 + w / 2, gpu_vals[2] + 3.8),
-        xytext=(2.58, 53.5),
-        ha="center",
-        fontsize=8.0,
-        color=AMBER,
-        bbox=dict(boxstyle="round,pad=0.35", facecolor=CARD, edgecolor=AMBER, lw=0.9),
-        arrowprops=dict(arrowstyle="->", color=AMBER, lw=1.1, connectionstyle="arc3,rad=0.18"),
-    )
 
     # Right panel: Single-Kernel Peak DRAM Bandwidth (32768 x 1536 GEMV)
     k = summary["kernels"]
@@ -109,17 +183,17 @@ def plot_roofline_decode(summary: dict, out_path: Path) -> None:
     gpu_bw = [k["metal_gpu_gemv_32k_f16_gbps"], k["metal_gpu_gemv_32k_i8_gbps"], k["metal_gpu_gemv_32k_i4_gbps"]]
 
     xk = np.arange(len(k_labels))
-    b1 = ax2.bar(xk - w / 2, cpu_bw, width=w, color=EMERALD, label="CPU NEON (18T)", zorder=3)
-    b2 = ax2.bar(xk + w / 2, gpu_bw, width=w, color=AMBER, label="Metal MSL GPU (warm MTLBuffer)", zorder=3)
+    b1 = ax2.bar(xk - w / 2, cpu_bw, width=w, color=CYAN, label="CPU NEON (18T)", zorder=3)
+    b2 = ax2.bar(xk + w / 2, gpu_bw, width=w, color=AMBER, label="Metal MSL GPU (uchar4/half4)", zorder=3)
 
     for b in b1:
         h = b.get_height()
         ax2.text(b.get_x() + b.get_width() / 2, h + 4.0, f"{h:.1f}", ha="center", va="bottom",
-                 color=EMERALD, fontsize=9.5, fontweight="bold")
+                 color=CYAN, fontsize=9.3, fontweight="bold")
     for b in b2:
         h = b.get_height()
         ax2.text(b.get_x() + b.get_width() / 2, h + 4.0, f"{h:.1f}", ha="center", va="bottom",
-                 color=AMBER, fontsize=9.5, fontweight="bold")
+                 color=AMBER, fontsize=9.3, fontweight="bold")
 
     ax2.set_title("Single-Kernel Memory Bandwidth (32768 × 1536 GEMV)", pad=14)
     ax2.set_ylabel("Effective DRAM Bandwidth (GB / s)")
@@ -143,7 +217,7 @@ def plot_roofline_decode(summary: dict, out_path: Path) -> None:
     )
 
     fig.suptitle("infercore — Hardware Kernels & Real Qwen2.5-1.5B-Instruct Throughput (Apple M5 Pro)",
-                 fontsize=14, fontweight="bold", color=TEXT, y=0.98)
+                 fontsize=13.5, fontweight="bold", color=TEXT, y=0.98)
     plt.tight_layout(rect=[0, 0, 1, 0.93])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, facecolor=BG)
@@ -195,10 +269,9 @@ def plot_kv_and_radix(summary: dict, out_path: Path) -> None:
     saved = rad["saved_prefill_tokens"]
     computed = rad["query_tokens"] - saved
     ax3.bar(["Cold Prefill\n(No Cache)", "Radix Prefix Cache\n(Multi-Turn)"],
-            [rad["query_tokens"], computed], width=0.46, color=[SLATE_BAR, AMBER], zorder=3,
-            label="Tokens Computed")
+            [rad["query_tokens"], computed], width=0.46, color=[SLATE_BAR, AMBER], zorder=3)
     ax3.bar(["Radix Prefix Cache\n(Multi-Turn)"], [saved], bottom=[computed], width=0.46,
-            color=EMERALD, alpha=0.88, zorder=3, label="Prefix Tokens Skipped (CoW)")
+            color=EMERALD, alpha=0.88, zorder=3)
     ax3.text(0, rad["query_tokens"] + 500, f"{rad['query_tokens']:,}", ha="center", va="bottom",
              color=TEXT, fontsize=9.5, fontweight="bold")
     ax3.text(1, computed / 2, f"{computed:,}\ncomputed", ha="center", va="center",
@@ -226,7 +299,6 @@ def plot_sarathi_pareto(summary: dict, out_path: Path) -> None:
     fig.patch.set_facecolor(BG)
 
     rows = summary["scheduler_sweep"]
-    # Order by chunk budget ascending, unchunked last
     order = [r for r in rows if r["policy"] == "sarathi_chunked"] + [r for r in rows if r["policy"] != "sarathi_chunked"]
     x_labels = [f"B={r['chunk_budget']}" if r["policy"] == "sarathi_chunked" else "Unchunked\n(Baseline)" for r in order]
     itl = [r["itl_p99_ms"] for r in order]
@@ -235,11 +307,9 @@ def plot_sarathi_pareto(summary: dict, out_path: Path) -> None:
     slo = [r["slo_attainment_pct"] for r in order]
 
     x = np.arange(len(order))
-
-    # Left panel: ITL P99 Stall vs Joint-SLO Goodput across chunk budget B
     bar_colors = [CYAN if r["chunk_budget"] == 128 else (CORAL if r["policy"] != "sarathi_chunked" else SLATE_BAR)
                   for r in order]
-    bars = ax1.bar(x, goodput, width=0.52, color=bar_colors, zorder=3, label="Joint-SLO Goodput (req/s)")
+    bars = ax1.bar(x, goodput, width=0.52, color=bar_colors, zorder=3)
     for i, b in enumerate(bars):
         h = b.get_height()
         ax1.text(b.get_x() + b.get_width() / 2, h + 0.18, f"{h:.2f} req/s\n({slo[i]:.1f}% SLO)",
@@ -256,8 +326,8 @@ def plot_sarathi_pareto(summary: dict, out_path: Path) -> None:
     ax1_r = ax1.twinx()
     ax1_r.spines["top"].set_visible(False)
     ax1_r.spines["right"].set_color(AMBER)
-    ax1_r.plot(x, itl, color=AMBER, marker="o", linewidth=2.3, markersize=7, zorder=4, label="ITL P99 Decode Stall (ms)")
-    ax1_r.axhline(35.0, color=EMERALD, linestyle="--", linewidth=1.2, alpha=0.85, label="TPOT SLO (35 ms)")
+    ax1_r.plot(x, itl, color=AMBER, marker="o", linewidth=2.3, markersize=7, zorder=4)
+    ax1_r.axhline(35.0, color=EMERALD, linestyle="--", linewidth=1.2, alpha=0.85)
     ax1_r.set_ylabel("ITL P99 Decode Stall Latency (ms)", color=AMBER)
     ax1_r.tick_params(axis="y", colors=AMBER)
     ax1_r.set_ylim(0, 195)
@@ -271,15 +341,8 @@ def plot_sarathi_pareto(summary: dict, out_path: Path) -> None:
         arrowprops=dict(arrowstyle="->", color=EMERALD, lw=1.2, connectionstyle="arc3,rad=0.12"),
     )
 
-    # Right panel: TTFT P99 vs ITL P99 Tradeoff Frontier
     ax2.plot(itl, ttft, color=BORDER, linewidth=1.6, linestyle="--", zorder=2)
-    offsets = {
-        64: (18, 15),
-        128: (14, 30),
-        256: (10, 130),
-        512: (6, -125),
-        4096: (-58, 70),
-    }
+    offsets = {64: (18, 15), 128: (14, 30), 256: (10, 130), 512: (6, -125), 4096: (-58, 70)}
     for i, r in enumerate(order):
         is_opt = r["chunk_budget"] == 128
         is_base = r["policy"] != "sarathi_chunked"
@@ -314,42 +377,39 @@ def plot_sarathi_pareto(summary: dict, out_path: Path) -> None:
     plt.close(fig)
 
 
-def plot_inferz_preview(summary: dict, pt_ver: dict, out_path: Path) -> None:
-    """Render a crisp visual preview of the live `/inferz` profiler dashboard populated with real metrics."""
+def plot_inferz_preview(summary: dict, q7: dict, pt_ver: dict, out_path: Path) -> None:
     fig = plt.figure(figsize=(13.5, 4.6), dpi=220, facecolor=BG)
     ax = fig.add_axes([0, 0, 1, 1], facecolor=BG)
     ax.set_xlim(0, 100)
     ax.set_ylim(0, 42)
     ax.axis("off")
 
-    # Header bar
     ax.add_patch(patches.FancyBboxPatch((1.5, 34.5), 97, 6.0, boxstyle="round,pad=0.3,rounding_size=0.8",
                                         facecolor=CARD, edgecolor=BORDER, linewidth=1.2))
     ax.text(3.2, 38.4, "infercore  /inferz  Live Profiler", fontsize=14, fontweight="bold", color=CYAN, va="center")
-    ax.text(3.2, 35.9, "Model: Qwen2.5-1.5B-Instruct (1.54B, 5.47 ms mmap)   |   Host: Apple M5 Pro (18T CPU + 20-Core Metal 4 GPU)",
-            fontsize=8.8, color=MUTED, va="center")
+    ax.text(3.2, 35.9, "Models: Qwen2.5-1.5B & Qwen2.5-7B-Instruct (7.6B, 4-shard mmap 8.69 ms)   |   Host: Apple M5 Pro (Metal 4)",
+            fontsize=8.6, color=MUTED, va="center")
     ax.add_patch(patches.FancyBboxPatch((82.5, 36.2), 14.3, 2.7, boxstyle="round,pad=0.15,rounding_size=0.5",
                                         facecolor="#064E3B", edgecolor=EMERALD, linewidth=1.0))
     ax.text(89.65, 37.55, "PyTorch Cos: 1.0000", fontsize=8.5, fontweight="bold", color=EMERALD, ha="center", va="center")
 
-    runs = { (r["backend"], r["precision"]): r for r in summary["qwen2_5_1_5b_measured"]["runs"] }
-    i8 = runs[("cpu_accelerate_neon", "i8_g32")]
-    amx = runs[("cpu_accelerate_neon", "f32_amx")]
+    r15 = {(r["backend"], r["precision"]): r for r in summary["qwen2_5_1_5b_measured"]["runs"]}
+    r7 = {(r["backend"], r["precision"]): r for r in q7["runs"]}
     kv = summary["paged_kv_cache"]
     rad = summary["radix_prefix_cache"]
     opt = [r for r in summary["scheduler_sweep"] if r["chunk_budget"] == 128][0]
 
     cards = [
         (
-            "ROOFLINE & KERNEL TELEMETRY",
+            "ROOFLINE & METAL GPU TELEMETRY",
             CYAN,
-            "kMemoryBandwidthBound (Decode)",
+            "kMemoryBandwidthBound (96% Peak)",
             [
-                ("AMX Prefill Throughput", f"{amx['prefill_tok_per_sec']:.1f} tok/s"),
-                ("CPU NEON INT8 Decode", f"{i8['decode_tok_per_sec']:.2f} tok/s"),
-                ("Mean TPOT (INT8, 1.74 GB)", f"{i8['decode_tpot_ms']:.2f} ms"),
-                ("Peak GEMV BW (CPU / GPU)", f"{summary['kernels']['cpu_neon_gemv_32k_f16_gbps']:.0f} / {summary['kernels']['metal_gpu_gemv_32k_i8_gbps']:.0f} GB/s"),
-                ("PyTorch Top-5 Parity", f"{pt_ver['logit_comparisons']['metal_f16']['top5_overlap']}/5 (max Δ 2.5e-4)"),
+                ("1.5B Metal INT4 / INT8", f"{r15[('metal_msl_single_cmdbuf', 'i4_g32')]['decode_tok_per_sec']:.1f} / {r15[('metal_msl_single_cmdbuf', 'i8_g32')]['decode_tok_per_sec']:.1f} tok/s"),
+                ("7.6B Metal INT4 / INT8", f"{r7[('metal_msl_single_cmdbuf', 'i4_g32')]['decode_tok_per_sec']:.1f} / {r7[('metal_msl_single_cmdbuf', 'i8_g32')]['decode_tok_per_sec']:.1f} tok/s"),
+                ("7.6B Sustained FP16 BW", f"{r7[('metal_msl_single_cmdbuf', 'f16')]['achieved_decode_gbps']:.1f} GB/s"),
+                ("1-CmdBuf vs 280-Sync", "3.1×–9.9× Metal Speedup"),
+                ("PyTorch Top-5 Parity", f"{pt_ver['logit_comparisons']['metal_f16']['top5_overlap']}/5 (max Δ 2.8e-4)"),
             ],
         ),
         (
@@ -361,7 +421,7 @@ def plot_inferz_preview(summary: dict, pt_ver: dict, out_path: Path) -> None:
                 ("Joint-SLO Attainment", f"{opt['slo_attainment_pct']:.1f}%"),
                 ("ITL P99 Stall Latency", f"{opt['itl_p99_ms']:.2f} ms (5.4× ↓)"),
                 ("TPOT P50 / P99", f"{opt['tpot_p50_ms']:.1f} / {opt['tpot_p99_ms']:.1f} ms"),
-                ("Perfetto Trace Export", "/trace.json (28 KB)"),
+                ("Perfetto Traces", "28 KB + Before/After JSON"),
             ],
         ),
         (
@@ -382,16 +442,16 @@ def plot_inferz_preview(summary: dict, pt_ver: dict, out_path: Path) -> None:
     for cx, (title, accent, badge, metrics) in zip(xs, cards):
         ax.add_patch(patches.FancyBboxPatch((cx, 2.2), 31.0, 30.2, boxstyle="round,pad=0.3,rounding_size=0.8",
                                             facecolor=PANEL, edgecolor=BORDER, linewidth=1.2))
-        ax.text(cx + 1.4, 30.2, title, fontsize=9.2, fontweight="bold", color=accent, va="center")
+        ax.text(cx + 1.4, 30.2, title, fontsize=9.1, fontweight="bold", color=accent, va="center")
         ax.add_patch(patches.FancyBboxPatch((cx + 1.4, 25.4), 28.2, 2.9, boxstyle="round,pad=0.1,rounding_size=0.4",
                                             facecolor=CARD, edgecolor=accent, linewidth=0.9))
-        ax.text(cx + 15.5, 26.85, badge, fontsize=8.4, fontweight="bold", color=TEXT, ha="center", va="center")
+        ax.text(cx + 15.5, 26.85, badge, fontsize=8.3, fontweight="bold", color=TEXT, ha="center", va="center")
 
         y = 22.0
         for label, val in metrics:
             ax.plot([cx + 1.4, cx + 29.6], [y - 1.5, y - 1.5], color="#1E293B", linewidth=0.8)
-            ax.text(cx + 1.5, y, label, fontsize=8.3, color=MUTED, va="center")
-            ax.text(cx + 29.5, y, val, fontsize=8.5, fontweight="bold", color=TEXT, ha="right", va="center")
+            ax.text(cx + 1.5, y, label, fontsize=8.2, color=MUTED, va="center")
+            ax.text(cx + 29.5, y, val, fontsize=8.4, fontweight="bold", color=TEXT, ha="right", va="center")
             y -= 4.1
 
     fig.savefig(out_path, dpi=220, facecolor=BG)
@@ -401,15 +461,17 @@ def plot_inferz_preview(summary: dict, pt_ver: dict, out_path: Path) -> None:
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     summary = json.loads((repo / "benchmarks" / "results" / "summary.json").read_text())
+    q7 = json.loads((repo / "benchmarks" / "results" / "qwen7b_summary.json").read_text())
     pt_ver = json.loads((repo / "benchmarks" / "results" / "pytorch_verification.json").read_text())
     assets = repo / "docs" / "assets"
     assets.mkdir(parents=True, exist_ok=True)
 
+    plot_metal_before_after_and_7b(summary, q7, assets / "metal_before_after_7b.png")
     plot_roofline_decode(summary, assets / "roofline_decode.png")
     plot_kv_and_radix(summary, assets / "kv_fragmentation_radix.png")
     plot_sarathi_pareto(summary, assets / "sarathi_pareto.png")
-    plot_inferz_preview(summary, pt_ver, assets / "inferz_preview.png")
-    print("Generated 4 high-DPI charts in", assets)
+    plot_inferz_preview(summary, q7, pt_ver, assets / "inferz_preview.png")
+    print("Generated 5 high-DPI charts in", assets)
     return 0
 
 

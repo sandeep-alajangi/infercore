@@ -70,6 +70,29 @@ private:
     std::unordered_map<std::string, std::string> metadata_;
 };
 
+/// Multi-shard zero-copy mmap loader supporting both single-file (`model.safetensors`) and
+/// sharded HuggingFace checkpoints (`model.safetensors.index.json` -> `model-00001-of-N.safetensors`).
+class ShardedSafetensors {
+public:
+    ShardedSafetensors() = default;
+
+    /// Open either `model.safetensors` or `model.safetensors.index.json` in `model_dir`.
+    [[nodiscard]] static ShardedSafetensors open_directory(const std::filesystem::path& model_dir);
+
+    [[nodiscard]] size_t num_shards() const noexcept { return shards_.size(); }
+    [[nodiscard]] size_t num_tensors() const noexcept { return tensor_to_shard_.size(); }
+    [[nodiscard]] size_t total_file_size_bytes() const noexcept { return total_file_size_; }
+
+    [[nodiscard]] bool has_tensor(std::string_view name) const;
+    [[nodiscard]] TensorView get_tensor(std::string_view name) const;
+    void prefetch_hint() const noexcept;
+
+private:
+    std::vector<SafetensorsFile> shards_;
+    std::unordered_map<std::string, size_t> tensor_to_shard_;
+    size_t total_file_size_ = 0;
+};
+
 /// Write a collection of named tensors into the open `.safetensors` binary format.
 /// Used for unit-test roundtrips and exporting synthetic fixtures.
 void write_safetensors(const std::filesystem::path& path,

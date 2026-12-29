@@ -4,11 +4,14 @@ Whiteboard-ready answers to 12 deep systems questions grounded in `infercore`'s 
 
 ---
 
-### 1. Why did `cpu_accelerate_neon` INT8 reach 43.67 tok/s on Qwen2.5-1.5B while `metal_msl_gpu` INT8 reached 18.86 tok/s, even though the Metal GPU hit 140.67 GB/s on a single kernel?
-**Short answer**: Host-to-GPU synchronization overhead (`kHostSchedulerBound`), not GPU compute or DRAM bandwidth.
-* Single-kernel Metal INT8 GEMV on `32768 × 1536` runs in `0.40 ms` (`140.67 GB/s`).
-* However, `AcceleratedEngine::forward_token` calls ~280 discrete ops across 28 layers (`rms_norm`, Q/K/V/O/gate/up/down, `flash_attention_causal`, `lm_head`), and `MetalBackend` currently commits + calls `[cb waitUntilCompleted]` on each call (`src/backends/metal_backend.mm`). At ~150 µs/roundtrip, ~42 ms/token is spent waiting on CPU↔GPU command-buffer barriers.
-* **Fix**: Encode the entire 28-layer token forward pass into one `MTLCommandBuffer` with device-resident activation buffers (and fuse QKV & gate+up into single GEMVs), collapsing 280 sync points to **1 sync point per token**.
+### 1. Walk through the real profiling-driven optimization that sped up Metal GPU decode by 3.1×–9.9× (from 14–19 tok/s to 139.0 tok/s on 1.5B and 262.3 GB/s on 7.6B)!
+* **Diagnosis (`/inferz` `kHostSchedulerBound`)**: Initially, single-kernel Metal INT8 GEMV hit `140.8 GB/s`, yet end-to-end 1.5B decode sat at `14.1–18.5 tok/s` because `AcceleratedEngine` called `MetalBackend` per op — incurring ~280 `[cb waitUntilCompleted]` CPU↔GPU barriers/token (~42 ms/token pure sync overhead!).
+* **Fix (`MetalResidentEngine`, `src/backends/metal_backend.mm`)**:
+  1. Packed weights directly into `MTLResourceStorageModeShared` buffers (zero duplicate RAM — critical for fitting 7.6B FP16 cleanly in unified memory).
+  2. Kept all activations and the full KV cache resident in GPU unified memory, writing K/V projections directly into the KV cache slot offset and fusing QKV bias + O/down residual adds into the GEMV epilogue.
+  3. Vectorized INT4 GEMV with `uchar4` (8 INT4 weights + 2 `float4` x-loads per iteration, jumping single-kernel Metal INT4 from `70.8 → 110.3 GB/s`) and precomputed FP64 RoPE `inv_freq` on host so MSL matches PyTorch FP32 (`cos = 1.000000`).
+  4. Encoded all 28 layers + final norm + `lm_head` into **ONE `MTLCommandBuffer` + ONE `waitUntilCompleted` per token**.
+* **Measured Result**: Qwen2.5-1.5B INT4 jumped **14.10 → 138.95 tok/s (9.85×)** (`7.20 ms` TPOT); Qwen2.5-7B-Instruct hit **49.02 tok/s** in INT4 (`4.42 GB`) and **262.28 GB/s** sustained FP16 bandwidth (**96.1%** of Apple M5 Pro peak!).
 
 ### 2. Why is `batch_size = 1` autoregressive decode fundamentally memory-bandwidth bound, and how do quantization vs. continuous batching attack it differently?
 * At $B=1$ in FP16 on Qwen2.5-1.5B, one decode step performs $3.09\text{ GFLOP}$ while reading $3.09\text{ GB}$ of weights $\Rightarrow \text{AI} \approx 1.02\text{ FLOP/Byte}$ vs. hardware ridge points of $73\text{–}300\text{ FLOP/Byte}$.

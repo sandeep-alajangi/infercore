@@ -56,11 +56,13 @@ std::vector<int32_t> make_seq(int32_t base, size_t len) {
 
 int main(int argc, char** argv) {
     std::filesystem::path model_dir;
+    std::filesystem::path model_7b_dir;
     std::filesystem::path out_dir = "benchmarks/results";
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--model-7b-dir" && i + 1 < argc) model_7b_dir = argv[++i];
         else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
     }
     std::filesystem::create_directories(out_dir);
@@ -414,7 +416,9 @@ int main(int argc, char** argv) {
     double real_mmap_ms = 0.0;
     bool ran_real_model = false;
 
-    if (!model_dir.empty() && std::filesystem::exists(model_dir / "model.safetensors")) {
+    if (!model_dir.empty() &&
+        (std::filesystem::exists(model_dir / "model.safetensors") ||
+         std::filesystem::exists(model_dir / "model.safetensors.index.json"))) {
         ran_real_model = true;
         const auto tl0 = std::chrono::steady_clock::now();
         TransformerModel real_model = TransformerModel::load_from_directory(model_dir);
@@ -644,6 +648,107 @@ int main(int argc, char** argv) {
        << "  }\n"
        << "}\n";
     sj.close();
+
+    // =========================================================================
+    // Suite 6 (Optional): Real Qwen2.5-7B-Instruct (7.6B params, 15.2 GB, 4-shard mmap)
+    // =========================================================================
+    if (!model_7b_dir.empty() &&
+        (std::filesystem::exists(model_7b_dir / "model.safetensors.index.json") ||
+         std::filesystem::exists(model_7b_dir / "model.safetensors"))) {
+        const auto t7_0 = std::chrono::steady_clock::now();
+        TransformerModel m7b = TransformerModel::load_from_directory(model_7b_dir);
+        const auto t7_1 = std::chrono::steady_clock::now();
+        const double mmap_7b_ms = std::chrono::duration<double, std::milli>(t7_1 - t7_0).count();
+
+        std::cout << "[Suite 6: Real Qwen2.5-7B-Instruct (" << m7b.config().parameter_count()
+                  << " params, 4-shard zero-copy mmap=" << std::fixed << std::setprecision(2)
+                  << mmap_7b_ms << " ms)]\n";
+
+        const std::vector<int32_t> p7b = {
+            151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198,
+            151644, 872, 198, 840, 20772, 398, 1564, 304, 825, 63594, 11652, 25,
+            151645, 198, 151644, 77091, 198
+        };
+
+        std::vector<RealModelRun> runs_7b;
+        auto run_7b_cpu = [&](WeightPrecision prec) {
+            AcceleratedEngine eng(m7b, *cpu, prec);
+            (void)eng.generate(std::span<const int32_t>(p7b).subspan(0, 4), 2);
+            const GenerationResult g = eng.generate(p7b, 16);
+            RealModelRun r;
+            r.backend = "cpu_accelerate_neon";
+            r.precision = std::string(precision_name(prec));
+            r.weight_gb = static_cast<double>(eng.packed_weight_bytes()) / 1e9;
+            r.pack_ms = eng.pack_time_ms();
+            r.prefill_ms = g.prefill_ms;
+            r.prefill_tok_s = g.prefill_tok_per_sec;
+            r.decode_tok_s = g.decode_tok_per_sec;
+            r.decode_tpot_ms = (g.decode_tok_per_sec > 0.0) ? (1000.0 / g.decode_tok_per_sec) : 0.0;
+            r.achieved_decode_gbps = r.weight_gb * r.decode_tok_s;
+            runs_7b.push_back(r);
+            std::cout << "  " << std::setw(24) << std::left << r.backend
+                      << " " << std::setw(8) << r.precision
+                      << " | Wt=" << std::setprecision(2) << r.weight_gb << " GB"
+                      << " | Prefill=" << std::setprecision(1) << r.prefill_tok_s << " tok/s (" << r.prefill_ms << " ms)"
+                      << " | Decode=" << std::setprecision(2) << r.decode_tok_s << " tok/s (TPOT=" << r.decode_tpot_ms
+                      << " ms, " << r.achieved_decode_gbps << " GB/s)\n";
+        };
+        auto run_7b_metal = [&](WeightPrecision prec) {
+            MetalResidentEngine gpu_eng(m7b, prec, 512);
+            (void)gpu_eng.generate(std::span<const int32_t>(p7b).subspan(0, 4), 2);
+            gpu_eng.reset_kv_cache();
+            const GenerationResult g = gpu_eng.generate(p7b, 20);
+            RealModelRun r;
+            r.backend = "metal_msl_single_cmdbuf";
+            r.precision = std::string(precision_name(prec));
+            r.weight_gb = static_cast<double>(gpu_eng.packed_weight_bytes()) / 1e9;
+            r.pack_ms = gpu_eng.pack_time_ms();
+            r.prefill_ms = g.prefill_ms;
+            r.prefill_tok_s = g.prefill_tok_per_sec;
+            r.decode_tok_s = g.decode_tok_per_sec;
+            r.decode_tpot_ms = (g.decode_tok_per_sec > 0.0) ? (1000.0 / g.decode_tok_per_sec) : 0.0;
+            r.achieved_decode_gbps = r.weight_gb * r.decode_tok_s;
+            runs_7b.push_back(r);
+            std::cout << "  " << std::setw(24) << std::left << r.backend
+                      << " " << std::setw(8) << r.precision
+                      << " | Wt=" << std::setprecision(2) << r.weight_gb << " GB"
+                      << " | Prefill=" << std::setprecision(1) << r.prefill_tok_s << " tok/s (" << r.prefill_ms << " ms)"
+                      << " | Decode=" << std::setprecision(2) << r.decode_tok_s << " tok/s (TPOT=" << r.decode_tpot_ms
+                      << " ms, " << r.achieved_decode_gbps << " GB/s)\n";
+        };
+
+        run_7b_cpu(WeightPrecision::I4_G32);
+        run_7b_cpu(WeightPrecision::I8_G32);
+        run_7b_cpu(WeightPrecision::F16);
+        if (has_metal) {
+            run_7b_metal(WeightPrecision::I4_G32);
+            run_7b_metal(WeightPrecision::I8_G32);
+            run_7b_metal(WeightPrecision::F16);
+        }
+        std::cout << "\n";
+
+        std::ofstream j7(out_dir / "qwen7b_summary.json", std::ios::trunc);
+        j7 << std::fixed << std::setprecision(4)
+           << "{\n"
+           << "  \"model\": \"Qwen2.5-7B-Instruct\",\n"
+           << "  \"params\": " << m7b.config().parameter_count() << ",\n"
+           << "  \"kv_bytes_per_token_fp16\": " << m7b.config().kv_bytes_per_token(2) << ",\n"
+           << "  \"zero_copy_4shard_mmap_ms\": " << mmap_7b_ms << ",\n"
+           << "  \"runs\": [\n";
+        for (size_t i = 0; i < runs_7b.size(); ++i) {
+            const auto& r = runs_7b[i];
+            j7 << "    {\"backend\": \"" << r.backend << "\", \"precision\": \"" << r.precision
+               << "\", \"weight_gb\": " << r.weight_gb
+               << ", \"pack_ms\": " << r.pack_ms
+               << ", \"prefill_ms\": " << r.prefill_ms
+               << ", \"prefill_tok_per_sec\": " << r.prefill_tok_s
+               << ", \"decode_tok_per_sec\": " << r.decode_tok_s
+               << ", \"decode_tpot_ms\": " << r.decode_tpot_ms
+               << ", \"achieved_decode_gbps\": " << r.achieved_decode_gbps << "}"
+               << (i + 1 < runs_7b.size() ? "," : "") << "\n";
+        }
+        j7 << "  ]\n}\n";
+    }
 
     std::cout << "Saved benchmark artifacts to " << out_dir << "\n";
     return 0;

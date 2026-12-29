@@ -175,7 +175,7 @@ private:
     void cache_small_tensors();
 
     ModelConfig config_;
-    std::unique_ptr<SafetensorsFile> mmap_file_;
+    std::unique_ptr<ShardedSafetensors> mmap_shards_;
     std::vector<OwnedTensor> owned_tensors_;  // Populated only for synthetic models
 
     TensorView embed_tokens_;

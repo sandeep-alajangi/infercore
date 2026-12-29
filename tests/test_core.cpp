@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -264,6 +265,49 @@ INFERCORE_TEST(overflow_scalar_tensor_and_json_hardening_regressions) {
         threw_depth = true;
     }
     EXPECT_TRUE(threw_depth);
+}
+
+INFERCORE_TEST(sharded_safetensors_index_json_roundtrip_and_safety) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "infercore_test_sharded_model";
+    std::filesystem::create_directories(dir);
+
+    const std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
+    const std::vector<float> b = {-5.0f, 6.5f};
+    OwnedTensor ta = OwnedTensor::from_f32(a, {2, 2});
+    OwnedTensor tb = OwnedTensor::from_f32_as_bf16(b, {2});
+
+    write_safetensors(dir / "model-00001-of-00002.safetensors", {{"w.a", ta.view()}});
+    write_safetensors(dir / "model-00002-of-00002.safetensors", {{"w.b", tb.view()}});
+
+    {
+        std::ofstream idx(dir / "model.safetensors.index.json", std::ios::trunc);
+        idx << "{\"metadata\":{\"total_size\":20},\"weight_map\":{"
+            << "\"w.a\":\"model-00001-of-00002.safetensors\","
+            << "\"w.b\":\"model-00002-of-00002.safetensors\"}}";
+    }
+
+    ShardedSafetensors ss = ShardedSafetensors::open_directory(dir);
+    EXPECT_EQ(ss.num_shards(), 2u);
+    EXPECT_EQ(ss.num_tensors(), 2u);
+    EXPECT_TRUE(ss.has_tensor("w.a"));
+    EXPECT_TRUE(ss.has_tensor("w.b"));
+    EXPECT_NEAR(ss.get_tensor("w.a").to_f32_vector()[3], 4.0f, 1e-6f);
+    EXPECT_NEAR(ss.get_tensor("w.b").to_f32_vector()[1], 6.5f, 1e-2f);
+
+    // Path traversal rejection in shard index
+    {
+        std::ofstream idx(dir / "model.safetensors.index.json", std::ios::trunc);
+        idx << "{\"weight_map\":{\"evil\":\"../escape.safetensors\"}}";
+    }
+    bool threw_traversal = false;
+    try {
+        (void)ShardedSafetensors::open_directory(dir);
+    } catch (const std::runtime_error&) {
+        threw_traversal = true;
+    }
+    EXPECT_TRUE(threw_traversal);
+    std::filesystem::remove_all(dir);
 }
 
 INFERCORE_TEST_MAIN()

@@ -337,11 +337,11 @@ int32_t Sampler::sample(std::span<const float> logits, const SamplingParams& par
 TransformerModel TransformerModel::load_from_directory(const std::filesystem::path& model_dir) {
     TransformerModel model;
     model.config_ = ModelConfig::from_json_file(model_dir / "config.json");
-    model.mmap_file_ = std::make_unique<SafetensorsFile>(
-        SafetensorsFile::open(model_dir / "model.safetensors"));
-    model.mmap_file_->prefetch_hint();
+    model.mmap_shards_ = std::make_unique<ShardedSafetensors>(
+        ShardedSafetensors::open_directory(model_dir));
+    model.mmap_shards_->prefetch_hint();
 
-    const SafetensorsFile& sf = *model.mmap_file_;
+    const ShardedSafetensors& sf = *model.mmap_shards_;
     model.embed_tokens_ = sf.get_tensor("model.embed_tokens.weight");
     model.final_norm_ = sf.get_tensor("model.norm.weight");
     if (sf.has_tensor("lm_head.weight")) {

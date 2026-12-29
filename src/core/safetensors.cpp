@@ -195,6 +195,87 @@ void SafetensorsFile::prefetch_hint() const noexcept {
     }
 }
 
+ShardedSafetensors ShardedSafetensors::open_directory(const std::filesystem::path& model_dir) {
+    ShardedSafetensors ss;
+    const std::filesystem::path single_path = model_dir / "model.safetensors";
+    const std::filesystem::path index_path = model_dir / "model.safetensors.index.json";
+
+    if (std::filesystem::exists(single_path)) {
+        SafetensorsFile sf = SafetensorsFile::open(single_path);
+        ss.total_file_size_ = sf.file_size_bytes();
+        for (const std::string& name : sf.tensor_names()) {
+            ss.tensor_to_shard_.emplace(name, 0);
+        }
+        ss.shards_.push_back(std::move(sf));
+        return ss;
+    }
+
+    if (!std::filesystem::exists(index_path)) {
+        throw std::runtime_error("Neither model.safetensors nor model.safetensors.index.json found in: " +
+                                 model_dir.string());
+    }
+
+    std::ifstream in(index_path);
+    if (!in) {
+        throw std::runtime_error("Failed to open shard index: " + index_path.string());
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const JsonValue root = parse_json(buf.str());
+    const auto& weight_map = root.at("weight_map").as_object();
+
+    std::unordered_map<std::string, size_t> file_to_idx;
+    std::vector<std::string> unique_files;
+    for (const auto& [tensor_name, shard_val] : weight_map) {
+        const std::string& shard_file = shard_val.as_string();
+        const std::filesystem::path rel(shard_file);
+        if (rel.is_absolute() || rel.has_parent_path() || shard_file.find("..") != std::string::npos) {
+            throw std::runtime_error("Unsafe shard filename in index.json: " + shard_file);
+        }
+        if (!file_to_idx.contains(shard_file)) {
+            file_to_idx.emplace(shard_file, unique_files.size());
+            unique_files.push_back(shard_file);
+        }
+    }
+    std::sort(unique_files.begin(), unique_files.end());
+    file_to_idx.clear();
+    ss.shards_.reserve(unique_files.size());
+    for (size_t i = 0; i < unique_files.size(); ++i) {
+        file_to_idx.emplace(unique_files[i], i);
+        SafetensorsFile sf = SafetensorsFile::open(model_dir / unique_files[i]);
+        ss.total_file_size_ += sf.file_size_bytes();
+        ss.shards_.push_back(std::move(sf));
+    }
+
+    for (const auto& [tensor_name, shard_val] : weight_map) {
+        const size_t idx = file_to_idx.at(shard_val.as_string());
+        if (!ss.shards_[idx].has_tensor(tensor_name)) {
+            throw std::runtime_error("Tensor '" + tensor_name + "' missing from declared shard '" +
+                                     shard_val.as_string() + "'");
+        }
+        ss.tensor_to_shard_.emplace(tensor_name, idx);
+    }
+    return ss;
+}
+
+bool ShardedSafetensors::has_tensor(std::string_view name) const {
+    return tensor_to_shard_.find(std::string(name)) != tensor_to_shard_.end();
+}
+
+TensorView ShardedSafetensors::get_tensor(std::string_view name) const {
+    const auto it = tensor_to_shard_.find(std::string(name));
+    if (it == tensor_to_shard_.end()) {
+        throw std::out_of_range("Tensor not found in ShardedSafetensors: " + std::string(name));
+    }
+    return shards_[it->second].get_tensor(name);
+}
+
+void ShardedSafetensors::prefetch_hint() const noexcept {
+    for (const auto& sf : shards_) {
+        sf.prefetch_hint();
+    }
+}
+
 void write_safetensors(const std::filesystem::path& path,
                        const std::vector<std::pair<std::string, TensorView>>& tensors,
                        const std::unordered_map<std::string, std::string>& metadata) {
