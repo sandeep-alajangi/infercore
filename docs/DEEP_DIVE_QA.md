@@ -4,9 +4,9 @@ Whiteboard-ready answers to 12 deep systems questions grounded in `infercore`'s 
 
 ---
 
-### 1. Why did `cpu_accelerate_neon` INT8 reach 44.36 tok/s on Qwen2.5-1.5B while `metal_msl_gpu` INT8 reached 18.73 tok/s, even though the Metal GPU hit 138.02 GB/s on a single kernel?
+### 1. Why did `cpu_accelerate_neon` INT8 reach 43.67 tok/s on Qwen2.5-1.5B while `metal_msl_gpu` INT8 reached 18.86 tok/s, even though the Metal GPU hit 140.67 GB/s on a single kernel?
 **Short answer**: Host-to-GPU synchronization overhead (`kHostSchedulerBound`), not GPU compute or DRAM bandwidth.
-* Single-kernel Metal INT8 GEMV on `32768 × 1536` runs in `0.41 ms` (`138.02 GB/s`).
+* Single-kernel Metal INT8 GEMV on `32768 × 1536` runs in `0.40 ms` (`140.67 GB/s`).
 * However, `AcceleratedEngine::forward_token` calls ~280 discrete ops across 28 layers (`rms_norm`, Q/K/V/O/gate/up/down, `flash_attention_causal`, `lm_head`), and `MetalBackend` currently commits + calls `[cb waitUntilCompleted]` on each call (`src/backends/metal_backend.mm`). At ~150 µs/roundtrip, ~42 ms/token is spent waiting on CPU↔GPU command-buffer barriers.
 * **Fix**: Encode the entire 28-layer token forward pass into one `MTLCommandBuffer` with device-resident activation buffers (and fuse QKV & gate+up into single GEMVs), collapsing 280 sync points to **1 sync point per token**.
 
@@ -17,7 +17,7 @@ Whiteboard-ready answers to 12 deep systems questions grounded in `infercore`'s 
 
 ### 3. Why did `infercore`'s CPU NEON INT4 GEMV initially lag INT8, and how did pure vector nibble unpacking double its bandwidth?
 * Initially (`src/backends/cpu_backend.cpp`), unpacking 4-bit nibbles used a scalar 4-element loop into a stack array before `vld1q_f32`, stalling the ARM64 load/store pipeline (`41.14 GB/s`, `0.77 ms`).
-* Replacing it with pure NEON vector instructions — loading 16 packed 4-bit weights in a single `vld1_u8`, masking (`vand_u8`) and shifting (`vshr_n_u8`), widening + subtracting bias (`vsubq_s16`), and pairing with `vld2q_f32` deinterleaved activation loads — jumped kernel bandwidth to **74.11 GB/s** (`0.43 ms`) and lifted real Qwen2.5-1.5B INT4 decode to **40.35 tok/s** in just **0.97 GB** of RAM.
+* Replacing it with pure NEON vector instructions — loading 16 packed 4-bit weights in a single `vld1_u8`, masking (`vand_u8`) and shifting (`vshr_n_u8`), widening + subtracting bias (`vsubq_s16`), and pairing with `vld2q_f32` deinterleaved activation loads — jumped kernel bandwidth to **80.20 GB/s** (`0.39 ms`) and lifted real Qwen2.5-1.5B INT4 decode to **39.98 tok/s** in just **0.97 GB** of RAM.
 
 ### 4. Why does `PagedKVCache` eliminate external fragmentation completely, and what determines the optimal `block_size`?
 * Because every physical allocation is a fixed-size page (`block_size = 16` tokens), any free block can serve any logical page of any sequence — external fragmentation is mathematically **0.0%**.
