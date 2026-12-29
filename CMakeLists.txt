@@ -93,6 +93,12 @@ else()
     target_link_libraries(infercore_backends PUBLIC Threads::Threads)
 endif()
 
+# Memory management library (Paged KV-Cache virtual memory allocator)
+add_library(infercore_memory STATIC
+    src/memory/kv_cache.cpp
+)
+target_link_libraries(infercore_memory PUBLIC infercore_core)
+
 if(INFERCORE_BUILD_TESTS)
     enable_testing()
 
@@ -103,4 +109,8 @@ if(INFERCORE_BUILD_TESTS)
     add_executable(test_kernels tests/test_kernels.cpp)
     target_link_libraries(test_kernels PRIVATE infercore_backends)
     add_test(NAME test_kernels COMMAND test_kernels)
+
+    add_executable(test_kv_cache tests/test_kv_cache.cpp)
+    target_link_libraries(test_kv_cache PRIVATE infercore_memory)
+    add_test(NAME test_kv_cache COMMAND test_kv_cache)
 endif()
