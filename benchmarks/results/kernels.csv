@@ -1,0 +1,12 @@
+kernel,backend,shape,latency_ms,achieved_tflops,achieved_gbps
+gemm_f32_amx,cpu_amx,128x8960x1536,2.6260,1.3416,23.0096
+gemm_f32_amx,cpu_amx,512x8960x1536,7.9329,1.7765,9.6492
+gemv_f16,cpu_neon,32768x1536,0.5486,0.1835,183.7296
+gemv_i8_g32,cpu_neon,32768x1536,0.3711,0.2713,152.9667
+gemv_i4_g32,cpu_neon,32768x1536,0.4263,0.2361,74.1055
+gemv_f16,metal_msl_gpu,32768x1536,0.9215,0.1092,109.3829
+gemv_i8_g32,metal_msl_gpu,32768x1536,0.4112,0.2448,138.0213
+gemv_i4_g32,metal_msl_gpu,32768x1536,0.4370,0.2303,72.2961
+attention_naive,cpu_scalar,512x12x128,52.3633,0.0154,0
+flash_attention_v2,cpu_neon,512x12x128,2.9672,0.2719,0
+flash_attention_v2,metal_msl_gpu,512x12x128,4.0160,0.2009,0

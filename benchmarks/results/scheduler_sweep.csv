@@ -1,0 +1,6 @@
+policy,chunk_budget,completed,ttft_p50_ms,ttft_p99_ms,tpot_p50_ms,tpot_p99_ms,itl_p99_ms,slo_attainment_pct,goodput_rps,radix_saved_tokens
+unchunked_baseline,4096,24,249.81,470.44,39.28,60.03,157.80,45.83,5.41,0
+sarathi_chunked,64,24,856.85,1565.03,20.46,20.46,20.46,37.50,3.05,1024
+sarathi_chunked,128,24,515.30,898.22,29.03,29.42,29.42,70.83,7.23,768
+sarathi_chunked,256,24,361.81,608.58,37.40,47.34,47.34,45.83,5.21,256
+sarathi_chunked,512,24,281.65,453.47,38.51,76.14,83.18,45.83,5.54,0

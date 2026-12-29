@@ -1,0 +1,79 @@
+{
+  "model": "Qwen2.5-1.5B-Instruct",
+  "prompt_token_count": 34,
+  "pytorch_ref_ms": 312.60791700333357,
+  "logit_comparisons": {
+    "cpu_f32_amx": {
+      "max_abs_err": 0.0002467632293701172,
+      "mean_abs_err": 3.9519218262284994e-05,
+      "cosine_similarity": 1.0,
+      "ref_top1": 785,
+      "got_top1": 785,
+      "top1_match": true,
+      "top5_overlap": 5,
+      "prefill_ms": 197.667
+    },
+    "metal_f16": {
+      "max_abs_err": 0.00025016069412231445,
+      "mean_abs_err": 3.816386379185133e-05,
+      "cosine_similarity": 1.0,
+      "ref_top1": 785,
+      "got_top1": 785,
+      "top1_match": true,
+      "top5_overlap": 5,
+      "prefill_ms": 1673.902
+    },
+    "metal_i8_g32": {
+      "max_abs_err": 0.2741279602050781,
+      "mean_abs_err": 0.046903133392333984,
+      "cosine_similarity": 0.9999430179595947,
+      "ref_top1": 785,
+      "got_top1": 785,
+      "top1_match": true,
+      "top5_overlap": 5,
+      "prefill_ms": 1368.347
+    },
+    "metal_i4_g32": {
+      "max_abs_err": 6.158779144287109,
+      "mean_abs_err": 1.1730402708053589,
+      "cosine_similarity": 0.9686174392700195,
+      "ref_top1": 785,
+      "got_top1": 785,
+      "top1_match": true,
+      "top5_overlap": 5,
+      "prefill_ms": 1444.794
+    }
+  },
+  "generation_samples": {
+    "metal_f16": {
+      "generated_tokens": [
+        785,
+        6722,
+        315,
+        9625,
+        374,
+        12095,
+        13,
+        151645
+      ],
+      "decoded_text": "The capital of France is Paris.",
+      "prefill_ms": 1653.841,
+      "decode_tok_per_sec": 16.451
+    },
+    "metal_i4_g32": {
+      "generated_tokens": [
+        785,
+        6722,
+        315,
+        9625,
+        374,
+        12095,
+        13,
+        151645
+      ],
+      "decoded_text": "The capital of France is Paris.",
+      "prefill_ms": 1408.786,
+      "decode_tok_per_sec": 18.519
+    }
+  }
+}

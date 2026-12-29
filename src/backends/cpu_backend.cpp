@@ -1,9 +1,13 @@
 #include "infercore/backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -294,27 +298,104 @@ inline void scale_f32_simd(float alpha, float* y, int64_t len) noexcept {
 #endif
 }
 
-template <typename Fn>
-void parallel_for_range(int64_t total, int num_threads, int64_t min_chunk, Fn&& fn) {
-    if (total <= 0) return;
-    const int threads = std::max(1, std::min<int>(num_threads, static_cast<int>((total + min_chunk - 1) / min_chunk)));
-    if (threads <= 1) {
-        fn(0, total);
-        return;
-    }
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(threads - 1));
-    const int64_t chunk = (total + threads - 1) / threads;
-    for (int t = 1; t < threads; ++t) {
-        const int64_t begin = static_cast<int64_t>(t) * chunk;
-        const int64_t end = std::min<int64_t>(total, begin + chunk);
-        if (begin < end) {
-            pool.emplace_back([begin, end, &fn]() { fn(begin, end); });
+class StaticThreadPool {
+public:
+    explicit StaticThreadPool(int num_threads) : num_threads_(std::max(1, num_threads)) {
+        workers_.reserve(static_cast<size_t>(num_threads_ - 1));
+        for (int t = 1; t < num_threads_; ++t) {
+            workers_.emplace_back([this, t]() { worker_loop(t); });
         }
     }
-    fn(0, std::min<int64_t>(total, chunk));
-    for (auto& th : pool) th.join();
-}
+
+    ~StaticThreadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+            ++generation_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    StaticThreadPool(const StaticThreadPool&) = delete;
+    StaticThreadPool& operator=(const StaticThreadPool&) = delete;
+
+    template <typename Fn>
+    void parallel_for(int64_t total, int64_t min_chunk, Fn&& fn) {
+        if (total <= 0) return;
+        const int active = std::max(
+            1, std::min<int>(num_threads_, static_cast<int>((total + min_chunk - 1) / min_chunk)));
+        if (active <= 1) {
+            fn(0, total);
+            return;
+        }
+        const int64_t chunk = (total + active - 1) / active;
+        std::function<void(int)> task = [total, chunk, &fn](int tid) {
+            const int64_t begin = static_cast<int64_t>(tid) * chunk;
+            const int64_t end = std::min<int64_t>(total, begin + chunk);
+            if (begin < end) fn(begin, end);
+        };
+
+        std::unique_lock<std::mutex> lock(dispatch_mu_);
+        {
+            std::lock_guard<std::mutex> gl(mu_);
+            current_task_ = &task;
+            active_workers_ = active;
+            pending_workers_ = active - 1;
+            ++generation_;
+        }
+        cv_start_.notify_all();
+
+        // Main thread runs shard 0
+        task(0);
+
+        std::unique_lock<std::mutex> gl(mu_);
+        cv_done_.wait(gl, [this]() { return pending_workers_ == 0; });
+        current_task_ = nullptr;
+    }
+
+    [[nodiscard]] int size() const noexcept { return num_threads_; }
+
+private:
+    void worker_loop(int tid) {
+        uint64_t seen_gen = 0;
+        while (true) {
+            std::function<void(int)>* task_ptr = nullptr;
+            bool run = false;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_start_.wait(lock, [this, seen_gen]() { return stop_ || generation_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = generation_;
+                if (tid < active_workers_ && current_task_ != nullptr) {
+                    task_ptr = current_task_;
+                    run = true;
+                }
+            }
+            if (run) {
+                (*task_ptr)(tid);
+                std::lock_guard<std::mutex> lock(mu_);
+                if (--pending_workers_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int num_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex dispatch_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::function<void(int)>* current_task_ = nullptr;
+    int active_workers_ = 0;
+    int pending_workers_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+};
 
 std::string query_cpu_brand() {
 #if defined(__APPLE__)
@@ -331,9 +412,10 @@ std::string query_cpu_brand() {
 
 class CpuBackend final : public ComputeBackend {
 public:
-    explicit CpuBackend(int num_threads) {
-        const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
-        num_threads_ = (num_threads > 0) ? num_threads : static_cast<int>(hw);
+    explicit CpuBackend(int num_threads)
+        : num_threads_((num_threads > 0) ? num_threads
+                                         : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()))),
+          pool_(num_threads_) {
         caps_.backend_name = "cpu_accelerate_neon";
         caps_.device_name = query_cpu_brand();
         caps_.is_gpu = false;
@@ -350,7 +432,7 @@ public:
                   int64_t num_rows,
                   int64_t dim,
                   float eps) override {
-        parallel_for_range(num_rows, num_threads_, 16, [&](int64_t r0, int64_t r1) {
+        pool_.parallel_for(num_rows, 16, [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
                 const float* xr = x + r * dim;
                 float* yr = out + r * dim;
@@ -387,7 +469,7 @@ public:
                     b, static_cast<int>(k),
                     0.0f, c, static_cast<int>(n));
 #else
-        parallel_for_range(m, num_threads_, 4, [&](int64_t r0, int64_t r1) {
+        pool_.parallel_for(m, 4, [&](int64_t r0, int64_t r1) {
             for (int64_t row = r0; row < r1; ++row) {
                 const float* ar = a + row * k;
                 float* cr = c + row * n;
@@ -404,7 +486,7 @@ public:
         const int64_t k = w.cols;
         const uint16_t* wdata = w.data.data();
 
-        parallel_for_range(n, num_threads_, 64, [&](int64_t r0, int64_t r1) {
+        pool_.parallel_for(n, 64, [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
                 const uint16_t* row = wdata + r * k;
 #if INFERCORE_HAS_NEON && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -440,7 +522,7 @@ public:
         const int8_t* qdata = w.data.data();
         const float* scales = w.scales.data();
 
-        parallel_for_range(n, num_threads_, 64, [&](int64_t r0, int64_t r1) {
+        pool_.parallel_for(n, 64, [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
                 const int8_t* row_q = qdata + r * k;
                 const float* row_s = scales + r * groups_per_row;
@@ -483,7 +565,7 @@ public:
         const uint8_t* pdata = w.packed.data();
         const float* scales = w.scales.data();
 
-        parallel_for_range(n, num_threads_, 64, [&](int64_t r0, int64_t r1) {
+        pool_.parallel_for(n, 64, [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
                 const uint8_t* row_p = pdata + r * packed_cols;
                 const float* row_s = scales + r * groups_per_row;
@@ -493,21 +575,28 @@ public:
                     const float* gx = x + g * gs;
                     float gsum = 0.0f;
 #if INFERCORE_HAS_NEON
+                    const uint8x8_t mask_lo = vdup_n_u8(0x0Fu);
+                    const int16x8_t bias_8 = vdupq_n_s16(8);
                     float32x4_t acc_even = vdupq_n_f32(0.0f);
                     float32x4_t acc_odd = vdupq_n_f32(0.0f);
                     int64_t bi = 0;
-                    for (; bi + 4 <= packed_gs; bi += 4) {
-                        alignas(16) float qe[4];
-                        alignas(16) float qo[4];
-                        for (int u = 0; u < 4; ++u) {
-                            const uint8_t b = gp[bi + u];
-                            qe[u] = static_cast<float>(static_cast<int>(b & 0x0Fu) - 8);
-                            qo[u] = static_cast<float>(static_cast<int>((b >> 4) & 0x0Fu) - 8);
-                        }
-                        // Deinterleave x[2*bi .. 2*bi+7] into even and odd lanes.
-                        const float32x4x2_t xv = vld2q_f32(gx + 2 * bi);
-                        acc_even = vfmaq_f32(acc_even, vld1q_f32(qe), xv.val[0]);
-                        acc_odd = vfmaq_f32(acc_odd, vld1q_f32(qo), xv.val[1]);
+                    for (; bi + 8 <= packed_gs; bi += 8) {
+                        // Load 8 packed bytes = 16 INT4 weights (8 even + 8 odd) in one NEON vector!
+                        const uint8x8_t raw = vld1_u8(gp + bi);
+                        const int16x8_t lo16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vand_u8(raw, mask_lo))), bias_8);
+                        const int16x8_t hi16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vshr_n_u8(raw, 4))), bias_8);
+
+                        const float32x4_t qe0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                        const float32x4_t qe1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                        const float32x4_t qo0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                        const float32x4_t qo1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+
+                        const float32x4x2_t xv0 = vld2q_f32(gx + 2 * bi);
+                        const float32x4x2_t xv1 = vld2q_f32(gx + 2 * bi + 8);
+                        acc_even = vfmaq_f32(acc_even, qe0, xv0.val[0]);
+                        acc_odd = vfmaq_f32(acc_odd, qo0, xv0.val[1]);
+                        acc_even = vfmaq_f32(acc_even, qe1, xv1.val[0]);
+                        acc_odd = vfmaq_f32(acc_odd, qo1, xv1.val[1]);
                     }
                     gsum = vaddvq_f32(vaddq_f32(acc_even, acc_odd));
                     for (; bi < packed_gs; ++bi) {
@@ -549,7 +638,7 @@ public:
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
         const int64_t total_work = seq_q * num_q_heads;
-        parallel_for_range(total_work, num_threads_, 4, [&](int64_t w0, int64_t w1) {
+        pool_.parallel_for(total_work, 4, [&](int64_t w0, int64_t w1) {
             alignas(64) float tile_scores[kTileKV];
             for (int64_t wi = w0; wi < w1; ++wi) {
                 const int64_t qi = wi / num_q_heads;
@@ -609,6 +698,7 @@ public:
 
 private:
     int num_threads_ = 1;
+    StaticThreadPool pool_;
     DeviceCapabilities caps_;
 };
 

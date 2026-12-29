@@ -100,13 +100,21 @@ add_library(infercore_memory STATIC
 )
 target_link_libraries(infercore_memory PUBLIC infercore_core)
 
-# Scheduler, Lock-Free Telemetry/Perfetto Profiler, and POSIX /inferz HTTP Server
+# Scheduler, Accelerated Engine, Lock-Free Telemetry/Perfetto Profiler, and POSIX /inferz HTTP Server
 add_library(infercore_runtime STATIC
+    src/core/engine.cpp
     src/profiler/telemetry.cpp
     src/scheduler/scheduler.cpp
     src/server/http_server.cpp
 )
 target_link_libraries(infercore_runtime PUBLIC infercore_memory infercore_backends)
+
+# Production CLI & Benchmark binaries
+add_executable(infercore_cli src/main_cli.cpp)
+target_link_libraries(infercore_cli PRIVATE infercore_runtime)
+
+add_executable(infercore_bench benchmarks/infercore_bench.cpp)
+target_link_libraries(infercore_bench PRIVATE infercore_runtime)
 
 if(INFERCORE_BUILD_TESTS)
     enable_testing()
