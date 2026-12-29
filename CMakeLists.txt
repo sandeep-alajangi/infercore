@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
-project(infercore VERSION 0.1.0 LANGUAGES CXX)
+if(APPLE)
+    project(infercore VERSION 0.1.0 LANGUAGES CXX OBJCXX)
+else()
+    project(infercore VERSION 0.1.0 LANGUAGES CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(APPLE)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(INFERCORE_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
@@ -61,10 +69,38 @@ target_include_directories(infercore_core PUBLIC
 )
 target_link_libraries(infercore_core PUBLIC infercore_warnings)
 
+# Compute backends library (Accelerate AMX/NEON + runtime-compiled Metal MSL GPU)
+set(INFERCORE_BACKEND_SOURCES
+    src/backends/cpu_backend.cpp
+)
+if(APPLE)
+    list(APPEND INFERCORE_BACKEND_SOURCES src/backends/metal_backend.mm)
+    set_source_files_properties(src/backends/metal_backend.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc;-Wno-gnu-zero-variadic-macro-arguments"
+    )
+endif()
+
+add_library(infercore_backends STATIC ${INFERCORE_BACKEND_SOURCES})
+target_link_libraries(infercore_backends PUBLIC infercore_core)
+if(APPLE)
+    target_link_libraries(infercore_backends PUBLIC
+        "-framework Accelerate"
+        "-framework Metal"
+        "-framework Foundation"
+    )
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(infercore_backends PUBLIC Threads::Threads)
+endif()
+
 if(INFERCORE_BUILD_TESTS)
     enable_testing()
 
     add_executable(test_core tests/test_core.cpp)
     target_link_libraries(test_core PRIVATE infercore_core)
     add_test(NAME test_core COMMAND test_core)
+
+    add_executable(test_kernels tests/test_kernels.cpp)
+    target_link_libraries(test_kernels PRIVATE infercore_backends)
+    add_test(NAME test_kernels COMMAND test_kernels)
 endif()
