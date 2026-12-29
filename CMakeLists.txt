@@ -100,6 +100,14 @@ add_library(infercore_memory STATIC
 )
 target_link_libraries(infercore_memory PUBLIC infercore_core)
 
+# Scheduler, Lock-Free Telemetry/Perfetto Profiler, and POSIX /inferz HTTP Server
+add_library(infercore_runtime STATIC
+    src/profiler/telemetry.cpp
+    src/scheduler/scheduler.cpp
+    src/server/http_server.cpp
+)
+target_link_libraries(infercore_runtime PUBLIC infercore_memory infercore_backends)
+
 if(INFERCORE_BUILD_TESTS)
     enable_testing()
 
@@ -118,4 +126,8 @@ if(INFERCORE_BUILD_TESTS)
     add_executable(test_radix_cache tests/test_radix_cache.cpp)
     target_link_libraries(test_radix_cache PRIVATE infercore_memory)
     add_test(NAME test_radix_cache COMMAND test_radix_cache)
+
+    add_executable(test_scheduler_telemetry tests/test_scheduler_telemetry.cpp)
+    target_link_libraries(test_scheduler_telemetry PRIVATE infercore_runtime)
+    add_test(NAME test_scheduler_telemetry COMMAND test_scheduler_telemetry)
 endif()
