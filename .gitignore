@@ -1,0 +1,29 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# Python & environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Model weights & large binary artifacts
+.models/
+models/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# macOS & IDE
+.DS_Store
+.vscode/
+.idea/
+*.dSYM/
+*.swp
+*.swo
