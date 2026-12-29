@@ -21,8 +21,13 @@ namespace {
 
 bool send_all(int fd, const std::string& data) {
     size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;
+#endif
     while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kFlags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -31,6 +36,22 @@ bool send_all(int fd, const std::string& data) {
         sent += static_cast<size_t>(n);
     }
     return true;
+}
+
+std::string html_escape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 16);
+    for (char c : input) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out.push_back(c); break;
+        }
+    }
+    return out;
 }
 
 std::string build_http_response(int status,
@@ -148,42 +169,98 @@ void InferzHttpServer::serve_loop() {
 }
 
 void InferzHttpServer::handle_client(int client_fd) {
-    // Apply a 2-second recv timeout to prevent slow-client hangs.
+    // Apply a 2-second recv timeout and disable SIGPIPE on abrupt peer disconnects.
     timeval tv{};
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int no_sigpipe = 1;
+    ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+
+    constexpr size_t kMaxHeaderBytes = 64 * 1024;
+    constexpr size_t kMaxBodyBytes = 1024 * 1024;  // 1 MiB cap
 
     std::string raw;
     raw.reserve(4096);
     char buf[4096];
     size_t header_end = std::string::npos;
     size_t content_length = 0;
+    bool bad_content_length = false;
+    bool payload_too_large = false;
 
-    while (raw.size() < 1024 * 1024) {
+    while (true) {
+        const size_t max_allowed =
+            (header_end == std::string::npos) ? kMaxHeaderBytes : (header_end + 4 + content_length);
+        if (raw.size() >= max_allowed) break;
+
         const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw.append(buf, static_cast<size_t>(n));
 
         if (header_end == std::string::npos) {
             header_end = raw.find("\r\n\r\n");
-            if (header_end != std::string::npos) {
-                const std::string hdr_lower = to_lower_ascii(std::string_view(raw).substr(0, header_end));
-                const size_t cl_pos = hdr_lower.find("content-length:");
-                if (cl_pos != std::string::npos) {
-                    size_t val_start = cl_pos + 15;
-                    while (val_start < hdr_lower.size() && hdr_lower[val_start] == ' ') ++val_start;
-                    content_length = static_cast<size_t>(std::strtoull(hdr_lower.c_str() + val_start, nullptr, 10));
+            if (header_end == std::string::npos) {
+                if (raw.size() > kMaxHeaderBytes) break;
+                continue;
+            }
+            const std::string hdr_lower = to_lower_ascii(std::string_view(raw).substr(0, header_end));
+            const size_t cl_pos = hdr_lower.find("content-length:");
+            if (cl_pos != std::string::npos) {
+                size_t val_start = cl_pos + 15;
+                while (val_start < hdr_lower.size() &&
+                       (hdr_lower[val_start] == ' ' || hdr_lower[val_start] == '\t')) {
+                    ++val_start;
                 }
+                size_t val_end = hdr_lower.find("\r\n", val_start);
+                if (val_end == std::string::npos) val_end = hdr_lower.size();
+                while (val_end > val_start &&
+                       (hdr_lower[val_end - 1] == ' ' || hdr_lower[val_end - 1] == '\t')) {
+                    --val_end;
+                }
+                if (val_start == val_end) {
+                    bad_content_length = true;
+                    break;
+                }
+                uint64_t parsed = 0;
+                for (size_t idx = val_start; idx < val_end; ++idx) {
+                    const char ch = hdr_lower[idx];
+                    if (ch < '0' || ch > '9') {
+                        bad_content_length = true;
+                        break;
+                    }
+                    const uint64_t digit = static_cast<uint64_t>(ch - '0');
+                    if (parsed > (kMaxBodyBytes - digit) / 10) {
+                        payload_too_large = true;
+                        break;
+                    }
+                    parsed = parsed * 10 + digit;
+                }
+                if (bad_content_length || payload_too_large) break;
+                content_length = static_cast<size_t>(parsed);
             }
         }
-        if (header_end != std::string::npos && raw.size() >= header_end + 4 + content_length) {
+        // Overflow-safe body completion check using subtraction.
+        if (header_end != std::string::npos && (raw.size() - (header_end + 4)) >= content_length) {
             break;
         }
     }
 
-    if (header_end == std::string::npos) {
-        send_all(client_fd, build_http_response(400, "Bad Request", "application/json", "{\"error\":\"malformed http\"}"));
+    if (payload_too_large) {
+        send_all(client_fd, build_http_response(413, "Payload Too Large", "application/json",
+                                                "{\"error\":\"content-length exceeds 1 MiB limit\"}\n"));
+        return;
+    }
+    if (bad_content_length || header_end == std::string::npos) {
+        send_all(client_fd, build_http_response(400, "Bad Request", "application/json",
+                                                "{\"error\":\"malformed http request\"}\n"));
+        return;
+    }
+    const size_t body_avail = raw.size() - (header_end + 4);
+    if (body_avail < content_length) {
+        send_all(client_fd, build_http_response(400, "Bad Request", "application/json",
+                                                "{\"error\":\"truncated request body\"}\n"));
         return;
     }
 
@@ -322,17 +399,18 @@ std::string InferzHttpServer::render_inferz_html(const InferzSnapshot& s) {
         << "table{width:100%;border-collapse:collapse;}td{padding:4px 0;border-bottom:1px solid #334155;}"
         << "td:last-child{text-align:right;color:#f8fafc;}a{color:#38bdf8;}</style></head><body>"
         << "<h1>infercore /inferz Live Profiler</h1>"
-        << "<div class='sub'>Model: <b>" << s.model_name << "</b> | Backend: <b>" << s.backend_name
+        << "<div class='sub'>Model: <b>" << html_escape(s.model_name) << "</b> | Backend: <b>"
+        << html_escape(s.backend_name)
         << "</b> | <a href='/inferz.json'>JSON</a> | <a href='/trace.json'>Perfetto Trace</a></div>"
         << "<div class='grid'>"
         << "<div class='card'><h2>Roofline Bottleneck Diagnosis</h2>"
-        << "<div class='badge'>" << bottleneck_name(s.roofline.classification) << "</div>"
+        << "<div class='badge'>" << html_escape(bottleneck_name(s.roofline.classification)) << "</div>"
         << "<table><tr><td>Arithmetic Intensity</td><td>" << s.roofline.arithmetic_intensity << " FLOP/B</td></tr>"
         << "<tr><td>Hardware Ridge Point</td><td>" << s.roofline.ridge_point << " FLOP/B</td></tr>"
         << "<tr><td>Achieved Throughput</td><td>" << s.roofline.achieved_tflops << " TFLOP/s</td></tr>"
         << "<tr><td>Achieved Bandwidth</td><td>" << s.roofline.achieved_gbps << " GB/s</td></tr>"
         << "<tr><td>Host Sched Overhead</td><td>" << (s.roofline.host_overhead_ratio * 100.0) << "%</td></tr></table>"
-        << "<p style='font-size:12px;color:#cbd5e1;'>" << s.roofline.recommendation << "</p></div>"
+        << "<p style='font-size:12px;color:#cbd5e1;'>" << html_escape(s.roofline.recommendation) << "</p></div>"
         << "<div class='card'><h2>Continuous Batching &amp; SLO Goodput</h2><table>"
         << "<tr><td>Completed / Running / Waiting</td><td>" << s.scheduler.total_completed << " / "
         << s.scheduler.running_count << " / " << s.scheduler.waiting_count << "</td></tr>"

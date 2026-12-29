@@ -55,7 +55,7 @@ public:
         return metadata_;
     }
 
-    /// Issue OS page-cache hint (POSIX madvise MADV_WILLNEED) for sequential weight streaming.
+    /// Issue OS page-cache hint (POSIX madvise MADV_SEQUENTIAL) for sequential weight streaming.
     void prefetch_hint() const noexcept;
 
 private:

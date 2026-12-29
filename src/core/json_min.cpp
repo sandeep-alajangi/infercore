@@ -16,7 +16,16 @@ bool JsonValue::as_bool() const {
 
 int64_t JsonValue::as_int() const {
     if (is_int()) return std::get<int64_t>(value_);
-    if (is_double()) return static_cast<int64_t>(std::get<double>(value_));
+    if (is_double()) {
+        const double d = std::get<double>(value_);
+        // Guard against NaN, Inf, fractional values, or out-of-range int64 conversion UB.
+        constexpr double kMinI64 = -9223372036854775808.0;  // -2^63 (exact in IEEE-754 double)
+        constexpr double kMaxI64Exclusive = 9223372036854775808.0;  // +2^63 (exact in IEEE-754 double)
+        if (!std::isfinite(d) || d < kMinI64 || d >= kMaxI64Exclusive || std::trunc(d) != d) {
+            throw std::overflow_error("JsonValue double cannot be safely converted to int64_t");
+        }
+        return static_cast<int64_t>(d);
+    }
     throw std::runtime_error("JsonValue is not integer");
 }
 
@@ -60,11 +69,13 @@ namespace {
 
 class Parser {
 public:
+    static constexpr size_t kMaxDepth = 128;
+
     explicit Parser(std::string_view src) : src_(src) {}
 
     JsonValue parse() {
         skip_ws();
-        JsonValue val = parse_value();
+        JsonValue val = parse_value(0);
         skip_ws();
         if (pos_ != src_.size()) {
             throw std::runtime_error("Trailing characters in JSON input");
@@ -95,11 +106,14 @@ private:
         return c;
     }
 
-    JsonValue parse_value() {
+    JsonValue parse_value(size_t depth) {
+        if (depth > kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeds limit (128)");
+        }
         skip_ws();
         const char c = peek();
-        if (c == '{') return parse_object();
-        if (c == '[') return parse_array();
+        if (c == '{') return parse_object(depth + 1);
+        if (c == '[') return parse_array(depth + 1);
         if (c == '"') return JsonValue(parse_string());
         if (c == 't' || c == 'f') return parse_bool();
         if (c == 'n') return parse_null();
@@ -107,7 +121,7 @@ private:
         throw std::runtime_error("Unexpected JSON token at byte " + std::to_string(pos_));
     }
 
-    JsonValue parse_object() {
+    JsonValue parse_object(size_t depth) {
         get();  // '{'
         JsonValue::Object obj;
         skip_ws();
@@ -121,7 +135,7 @@ private:
             std::string key = parse_string();
             skip_ws();
             if (get() != ':') throw std::runtime_error("Expected ':' after JSON object key");
-            JsonValue val = parse_value();
+            JsonValue val = parse_value(depth);
             obj.emplace(std::move(key), std::move(val));
             skip_ws();
             const char next = get();
@@ -131,7 +145,7 @@ private:
         return JsonValue(std::move(obj));
     }
 
-    JsonValue parse_array() {
+    JsonValue parse_array(size_t depth) {
         get();  // '['
         JsonValue::Array arr;
         skip_ws();
@@ -140,7 +154,7 @@ private:
             return JsonValue(std::move(arr));
         }
         while (true) {
-            arr.push_back(parse_value());
+            arr.push_back(parse_value(depth));
             skip_ws();
             const char next = get();
             if (next == ']') break;

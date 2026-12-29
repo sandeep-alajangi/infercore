@@ -33,6 +33,11 @@ namespace infercore {
 // Quantization & Matrix Conversion Helpers
 // -----------------------------------------------------------------------------
 
+uint64_t allocate_matrix_cache_id() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 MatrixF16 convert_to_f16_matrix(const TensorView& weight) {
     if (weight.rank() != 2) {
         throw std::invalid_argument("convert_to_f16_matrix expects a 2D weight tensor");
@@ -40,6 +45,7 @@ MatrixF16 convert_to_f16_matrix(const TensorView& weight) {
     MatrixF16 m;
     m.rows = weight.dim(0);
     m.cols = weight.dim(1);
+    m.cache_id = allocate_matrix_cache_id();
     const size_t n = static_cast<size_t>(m.rows * m.cols);
     m.data.resize(n);
 
@@ -71,6 +77,7 @@ QuantizedMatrixI8 quantize_matrix_i8(const TensorView& weight, int64_t group_siz
     q.rows = rows;
     q.cols = cols;
     q.group_size = group_size;
+    q.cache_id = allocate_matrix_cache_id();
     q.data.resize(static_cast<size_t>(rows * cols));
     q.scales.resize(static_cast<size_t>(rows * groups_per_row));
 
@@ -83,14 +90,17 @@ QuantizedMatrixI8 quantize_matrix_i8(const TensorView& weight, int64_t group_siz
             int8_t* grp_out = row_out + g * group_size;
             float max_abs = 0.0f;
             for (int64_t i = 0; i < group_size; ++i) {
-                max_abs = std::max(max_abs, std::abs(grp_in[i]));
+                if (std::isfinite(grp_in[i])) {
+                    max_abs = std::max(max_abs, std::abs(grp_in[i]));
+                }
             }
             const float scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
             const float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
             row_scales[g] = scale;
             for (int64_t i = 0; i < group_size; ++i) {
-                const int v = static_cast<int>(std::lround(grp_in[i] * inv_scale));
-                grp_out[i] = static_cast<int8_t>(std::clamp(v, -127, 127));
+                const float raw_s = grp_in[i] * inv_scale;
+                const float clamped = std::isfinite(raw_s) ? std::clamp(raw_s, -127.0f, 127.0f) : 0.0f;
+                grp_out[i] = static_cast<int8_t>(std::lround(clamped));
             }
         }
     }
@@ -115,6 +125,7 @@ QuantizedMatrixI4 quantize_matrix_i4(const TensorView& weight, int64_t group_siz
     q.rows = rows;
     q.cols = cols;
     q.group_size = group_size;
+    q.cache_id = allocate_matrix_cache_id();
     q.packed.resize(static_cast<size_t>(rows * packed_cols));
     q.scales.resize(static_cast<size_t>(rows * groups_per_row));
 
@@ -127,14 +138,18 @@ QuantizedMatrixI4 quantize_matrix_i4(const TensorView& weight, int64_t group_siz
             uint8_t* grp_out = row_out + g * (group_size / 2);
             float max_abs = 0.0f;
             for (int64_t i = 0; i < group_size; ++i) {
-                max_abs = std::max(max_abs, std::abs(grp_in[i]));
+                if (std::isfinite(grp_in[i])) {
+                    max_abs = std::max(max_abs, std::abs(grp_in[i]));
+                }
             }
             const float scale = (max_abs > 0.0f) ? (max_abs / 7.0f) : 1.0f;
             const float inv_scale = (max_abs > 0.0f) ? (7.0f / max_abs) : 0.0f;
             row_scales[g] = scale;
             for (int64_t i = 0; i < group_size; i += 2) {
-                const int q0 = std::clamp(static_cast<int>(std::lround(grp_in[i] * inv_scale)), -8, 7);
-                const int q1 = std::clamp(static_cast<int>(std::lround(grp_in[i + 1] * inv_scale)), -8, 7);
+                const float s0 = grp_in[i] * inv_scale;
+                const float s1 = grp_in[i + 1] * inv_scale;
+                const int q0 = static_cast<int>(std::lround(std::isfinite(s0) ? std::clamp(s0, -8.0f, 7.0f) : 0.0f));
+                const int q1 = static_cast<int>(std::lround(std::isfinite(s1) ? std::clamp(s1, -8.0f, 7.0f) : 0.0f));
                 const uint8_t lo = static_cast<uint8_t>(q0 + 8) & 0x0Fu;
                 const uint8_t hi = static_cast<uint8_t>(q1 + 8) & 0x0Fu;
                 grp_out[i / 2] = static_cast<uint8_t>(lo | (hi << 4));
@@ -325,8 +340,10 @@ public:
     template <typename Fn>
     void parallel_for(int64_t total, int64_t min_chunk, Fn&& fn) {
         if (total <= 0) return;
-        const int active = std::max(
-            1, std::min<int>(num_threads_, static_cast<int>((total + min_chunk - 1) / min_chunk)));
+        const int64_t safe_chunk = std::max<int64_t>(1, min_chunk);
+        const int64_t max_chunks = (total - 1) / safe_chunk + 1;
+        const int active = static_cast<int>(
+            std::max<int64_t>(1, std::min<int64_t>(num_threads_, max_chunks)));
         if (active <= 1) {
             fn(0, total);
             return;

@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -67,30 +69,45 @@ AcceleratedEngine::AcceleratedEngine(const TransformerModel& model,
 
     std::vector<std::thread> workers;
     workers.reserve(num_workers);
+    std::mutex err_mu;
+    std::exception_ptr first_error = nullptr;
 
-    auto pack_layer_range = [this](size_t l0, size_t l1) {
-        for (size_t l = l0; l < l1; ++l) {
-            const LayerWeights& src = model_.layer(static_cast<int64_t>(l));
-            PackedLayer& dst = layers_[l];
-            dst.input_norm = src.input_layernorm.to_f32_vector();
-            dst.post_attn_norm = src.post_attention_layernorm.to_f32_vector();
-            dst.q_w = pack_weight(src.q_weight);
-            if (src.q_bias) dst.q_b = src.q_bias->to_f32_vector();
-            dst.k_w = pack_weight(src.k_weight);
-            if (src.k_bias) dst.k_b = src.k_bias->to_f32_vector();
-            dst.v_w = pack_weight(src.v_weight);
-            if (src.v_bias) dst.v_b = src.v_bias->to_f32_vector();
-            dst.o_w = pack_weight(src.o_weight);
-            dst.gate_w = pack_weight(src.gate_weight);
-            dst.up_w = pack_weight(src.up_weight);
-            dst.down_w = pack_weight(src.down_weight);
+    auto capture_error = [&](std::exception_ptr ep) {
+        std::lock_guard<std::mutex> lock(err_mu);
+        if (!first_error) first_error = ep;
+    };
+
+    auto pack_layer_range = [this, &capture_error](size_t l0, size_t l1) {
+        try {
+            for (size_t l = l0; l < l1; ++l) {
+                const LayerWeights& src = model_.layer(static_cast<int64_t>(l));
+                PackedLayer& dst = layers_[l];
+                dst.input_norm = src.input_layernorm.to_f32_vector();
+                dst.post_attn_norm = src.post_attention_layernorm.to_f32_vector();
+                dst.q_w = pack_weight(src.q_weight);
+                if (src.q_bias) dst.q_b = src.q_bias->to_f32_vector();
+                dst.k_w = pack_weight(src.k_weight);
+                if (src.k_bias) dst.k_b = src.k_bias->to_f32_vector();
+                dst.v_w = pack_weight(src.v_weight);
+                if (src.v_bias) dst.v_b = src.v_bias->to_f32_vector();
+                dst.o_w = pack_weight(src.o_weight);
+                dst.gate_w = pack_weight(src.gate_weight);
+                dst.up_w = pack_weight(src.up_weight);
+                dst.down_w = pack_weight(src.down_weight);
+            }
+        } catch (...) {
+            capture_error(std::current_exception());
         }
     };
 
     // Dedicated worker packs the large lm_head while remaining workers pack transformer layers.
-    std::thread lm_thread([this]() {
-        final_norm_ = model_.final_norm().to_f32_vector();
-        lm_head_ = pack_weight(model_.lm_head());
+    std::thread lm_thread([this, &capture_error]() {
+        try {
+            final_norm_ = model_.final_norm().to_f32_vector();
+            lm_head_ = pack_weight(model_.lm_head());
+        } catch (...) {
+            capture_error(std::current_exception());
+        }
     });
 
     const size_t layer_workers = std::max<size_t>(1, num_workers - 1);
@@ -104,6 +121,9 @@ AcceleratedEngine::AcceleratedEngine(const TransformerModel& model,
     }
     for (auto& th : workers) th.join();
     lm_thread.join();
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
 
     size_t total_bytes = lm_head_.nbytes() + final_norm_.size() * sizeof(float);
     for (const auto& l : layers_) {
@@ -174,6 +194,12 @@ void AcceleratedEngine::forward_token(int32_t token_id,
                                       ContiguousKVCache& kv_cache,
                                       std::vector<float>& logits_out) const {
     const ModelConfig& cfg = model_.config();
+    if (token_id < 0 || token_id >= cfg.vocab_size) {
+        throw std::out_of_range("AcceleratedEngine::forward_token token_id out of vocab range");
+    }
+    if (pos < 0 || pos >= kv_cache.max_seq_len()) {
+        throw std::out_of_range("AcceleratedEngine::forward_token pos exceeds KV cache max_seq_len");
+    }
     const int64_t H = cfg.hidden_size;
     const int64_t I = cfg.intermediate_size;
     const int64_t Q = cfg.q_dim();
@@ -234,6 +260,14 @@ void AcceleratedEngine::forward_prefill(std::span<const int32_t> tokens,
     }
     const ModelConfig& cfg = model_.config();
     const int64_t S = static_cast<int64_t>(tokens.size());
+    if (start_pos < 0 || start_pos > kv_cache.max_seq_len() - S) {
+        throw std::out_of_range("AcceleratedEngine::forward_prefill range exceeds KV cache max_seq_len");
+    }
+    for (int32_t tok : tokens) {
+        if (tok < 0 || tok >= cfg.vocab_size) {
+            throw std::out_of_range("AcceleratedEngine::forward_prefill token_id out of vocab range");
+        }
+    }
     const int64_t H = cfg.hidden_size;
     const int64_t I = cfg.intermediate_size;
     const int64_t Q = cfg.q_dim();

@@ -94,6 +94,9 @@ void PagedKVCache::create_sequence_with_prefix(SequenceId seq_id,
     if (sequences_.contains(seq_id)) {
         throw std::invalid_argument("Sequence already exists in PagedKVCache");
     }
+    if (prefix_tokens < 0) {
+        throw std::invalid_argument("prefix_tokens must be non-negative");
+    }
     const size_t needed_blocks =
         (prefix_tokens > 0) ? static_cast<size_t>((prefix_tokens + block_size_ - 1) / block_size_) : 0;
     if (prefix_blocks.size() < needed_blocks) {
@@ -103,8 +106,17 @@ void PagedKVCache::create_sequence_with_prefix(SequenceId seq_id,
     bt.seq_id = seq_id;
     bt.num_tokens = prefix_tokens;
     bt.blocks.assign(prefix_blocks.begin(), prefix_blocks.begin() + static_cast<std::ptrdiff_t>(needed_blocks));
-    for (BlockId bid : bt.blocks) {
-        retain_block(bid);
+    size_t retained = 0;
+    try {
+        for (BlockId bid : bt.blocks) {
+            retain_block(bid);
+            ++retained;
+        }
+    } catch (...) {
+        for (size_t i = 0; i < retained; ++i) {
+            release_block(bt.blocks[i]);
+        }
+        throw;
     }
     sequences_.emplace(seq_id, std::move(bt));
 }
@@ -159,6 +171,19 @@ size_t PagedKVCache::required_new_blocks_for_append(const BlockTable& bt,
         }
     }
     return needed;
+}
+
+size_t PagedKVCache::blocks_needed_for_append(SequenceId seq_id, int64_t num_new_tokens) const {
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end() || it->second.swapped_out) {
+        throw std::out_of_range("blocks_needed_for_append: sequence missing or swapped out");
+    }
+    return required_new_blocks_for_append(it->second, num_new_tokens);
+}
+
+size_t PagedKVCache::swapped_block_count(SequenceId seq_id) const noexcept {
+    const auto it = swap_space_.find(seq_id);
+    return (it != swap_space_.end()) ? it->second.num_blocks : 0;
 }
 
 bool PagedKVCache::can_append(SequenceId seq_id, int64_t num_new_tokens) const {
@@ -352,11 +377,14 @@ void PagedKVCache::write_kv(SequenceId seq_id,
     if (bt.swapped_out) {
         throw std::logic_error("write_kv on swapped-out sequence");
     }
+    if (layer < 0 || layer >= num_layers_) {
+        throw std::out_of_range("write_kv layer out of range");
+    }
+    if (token_pos < 0 || token_pos >= bt.num_tokens) {
+        throw std::out_of_range("write_kv token_pos out of [0, num_tokens)");
+    }
     const size_t logical_blk = static_cast<size_t>(token_pos / block_size_);
     const int64_t slot = token_pos % block_size_;
-    if (logical_blk >= bt.blocks.size()) {
-        throw std::out_of_range("write_kv token_pos exceeds allocated blocks (call append_slots first)");
-    }
     // Enforce Copy-on-Write isolation before mutating any shared physical page!
     BlockId phys = bt.blocks[logical_blk];
     if (ref_counts_[static_cast<size_t>(phys)] > 1) {
@@ -371,6 +399,15 @@ void PagedKVCache::write_kv(SequenceId seq_id,
 
 const float* PagedKVCache::read_k(SequenceId seq_id, int64_t layer, int64_t token_pos) const {
     const auto& bt = sequences_.at(seq_id);
+    if (bt.swapped_out) {
+        throw std::logic_error("read_k on swapped-out sequence");
+    }
+    if (layer < 0 || layer >= num_layers_) {
+        throw std::out_of_range("read_k layer out of range");
+    }
+    if (token_pos < 0 || token_pos >= bt.num_tokens) {
+        throw std::out_of_range("read_k token_pos out of [0, num_tokens)");
+    }
     const size_t logical_blk = static_cast<size_t>(token_pos / block_size_);
     const int64_t slot = token_pos % block_size_;
     return k_slot_physical(bt.blocks.at(logical_blk), layer, slot);
@@ -378,6 +415,15 @@ const float* PagedKVCache::read_k(SequenceId seq_id, int64_t layer, int64_t toke
 
 const float* PagedKVCache::read_v(SequenceId seq_id, int64_t layer, int64_t token_pos) const {
     const auto& bt = sequences_.at(seq_id);
+    if (bt.swapped_out) {
+        throw std::logic_error("read_v on swapped-out sequence");
+    }
+    if (layer < 0 || layer >= num_layers_) {
+        throw std::out_of_range("read_v layer out of range");
+    }
+    if (token_pos < 0 || token_pos >= bt.num_tokens) {
+        throw std::out_of_range("read_v token_pos out of [0, num_tokens)");
+    }
     const size_t logical_blk = static_cast<size_t>(token_pos / block_size_);
     const int64_t slot = token_pos % block_size_;
     return v_slot_physical(bt.blocks.at(logical_blk), layer, slot);
@@ -391,6 +437,9 @@ void PagedKVCache::paged_gqa_attention_step(SequenceId seq_id,
     const auto& bt = sequences_.at(seq_id);
     if (bt.swapped_out) {
         throw std::logic_error("paged_gqa_attention_step called on swapped-out sequence");
+    }
+    if (layer < 0 || layer >= num_layers_) {
+        throw std::out_of_range("paged_gqa_attention_step layer out of range");
     }
     if (attend_len <= 0 || attend_len > bt.num_tokens) {
         throw std::out_of_range("paged_gqa_attention_step invalid attend_len");

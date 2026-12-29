@@ -208,4 +208,62 @@ INFERCORE_TEST(synthetic_transformer_forward_and_bf16_consistency) {
     }
 }
 
+INFERCORE_TEST(overflow_scalar_tensor_and_json_hardening_regressions) {
+    // 1. dtype_nbytes overflow throws std::overflow_error instead of wrapping silently.
+    bool threw_nbytes = false;
+    try {
+        (void)dtype_nbytes(DType::F32, std::numeric_limits<size_t>::max() / 2);
+    } catch (const std::overflow_error&) {
+        threw_nbytes = true;
+    }
+    EXPECT_TRUE(threw_nbytes);
+
+    // 2. 0-D scalar tensor (`shape: []`) has numel() == 1 and roundtrips cleanly via mmap safetensors!
+    const float scalar_val = 3.5f;
+    OwnedTensor scalar_t = OwnedTensor::from_f32(std::span<const float>(&scalar_val, 1), {});
+    EXPECT_EQ(scalar_t.numel(), 1u);
+    EXPECT_EQ(scalar_t.nbytes(), 4u);
+    const std::filesystem::path tmp_scalar =
+        std::filesystem::temp_directory_path() / "infercore_test_scalar.safetensors";
+    write_safetensors(tmp_scalar, {{"scalar_bias", scalar_t.view()}});
+    {
+        SafetensorsFile sf = SafetensorsFile::open(tmp_scalar);
+        TensorView v = sf.get_tensor("scalar_bias");
+        EXPECT_EQ(v.rank(), 0u);
+        EXPECT_EQ(v.numel(), 1u);
+        EXPECT_NEAR(v.to_f32_vector()[0], 3.5f, 1e-6f);
+    }
+    std::filesystem::remove(tmp_scalar);
+
+    // 3. JsonValue::as_int() rejects out-of-range and non-integral doubles cleanly.
+    const JsonValue big_d = parse_json("1e30");
+    bool threw_big = false;
+    try {
+        (void)big_d.as_int();
+    } catch (const std::overflow_error&) {
+        threw_big = true;
+    }
+    EXPECT_TRUE(threw_big);
+
+    const JsonValue frac_d = parse_json("3.25");
+    bool threw_frac = false;
+    try {
+        (void)frac_d.as_int();
+    } catch (const std::overflow_error&) {
+        threw_frac = true;
+    }
+    EXPECT_TRUE(threw_frac);
+
+    // 4. Deep JSON nesting (> 128) throws cleanly without stack overflow.
+    std::string deep(200, '[');
+    deep.append(200, ']');
+    bool threw_depth = false;
+    try {
+        (void)parse_json(deep);
+    } catch (const std::runtime_error&) {
+        threw_depth = true;
+    }
+    EXPECT_TRUE(threw_depth);
+}
+
 INFERCORE_TEST_MAIN()

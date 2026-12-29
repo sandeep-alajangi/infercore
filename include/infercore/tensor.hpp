@@ -26,7 +26,8 @@ enum class DType : uint8_t {
 [[nodiscard]] std::string_view dtype_name(DType dt) noexcept;
 [[nodiscard]] DType dtype_from_safetensors(std::string_view name);
 [[nodiscard]] size_t dtype_element_bits(DType dt) noexcept;
-[[nodiscard]] size_t dtype_nbytes(DType dt, size_t numel) noexcept;
+[[nodiscard]] size_t dtype_nbytes(DType dt, size_t numel);
+[[nodiscard]] size_t compute_shape_numel(std::span<const int64_t> shape);
 
 /// Exact IEEE-754 bfloat16 <-> float32 conversions.
 /// BF16 layout: 1 sign bit | 8 exponent bits | 7 mantissa bits (top 16 bits of FP32).

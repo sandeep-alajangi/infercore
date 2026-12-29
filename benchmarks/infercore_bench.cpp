@@ -424,7 +424,7 @@ int main(int argc, char** argv) {
         std::cout << "[Suite 5: Real Qwen2.5-1.5B-Instruct (" << real_model.config().parameter_count()
                   << " params, zero-copy mmap=" << real_mmap_ms << " ms)]\n";
 
-        // 32-token prompt + 16 generated tokens per configuration
+        // 28-token chat prompt + 16 generated tokens per configuration
         std::vector<int32_t> real_prompt = {
             151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198,
             151644, 872, 198, 840, 20772, 398, 1564, 304, 825, 63594, 11652, 25,

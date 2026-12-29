@@ -93,6 +93,13 @@ public:
     /// Free all physical blocks (decrementing ref_counts) and any host swap state for `seq_id`.
     void free_sequence(SequenceId seq_id);
 
+    /// Exact number of free physical blocks needed to append `num_new_tokens` to `seq_id`
+    /// (including 1 CoW block if the tail block is partial and shared).
+    [[nodiscard]] size_t blocks_needed_for_append(SequenceId seq_id, int64_t num_new_tokens = 1) const;
+
+    /// Number of physical blocks required to swap `seq_id` back into the pool (0 if not swapped).
+    [[nodiscard]] size_t swapped_block_count(SequenceId seq_id) const noexcept;
+
     /// Ensure capacity for `num_new_tokens` to be appended to `seq_id`.
     /// Returns false without modifying state if free blocks are insufficient (triggers preemption).
     [[nodiscard]] bool can_append(SequenceId seq_id, int64_t num_new_tokens = 1) const;

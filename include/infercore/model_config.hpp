@@ -46,7 +46,7 @@ struct ModelConfig {
     /// Active parameters exercised by linear projections per token (excludes token embedding lookup).
     [[nodiscard]] uint64_t linear_projection_params() const noexcept;
 
-    /// Model weight footprint in bytes at a given effective bytes-per-parameter (e.g., 2.0 for BF16/FP16, 0.5625 for Q4_G32).
+    /// Model weight footprint in bytes at a given effective bytes-per-parameter (e.g., 2.0 for BF16/FP16, 0.625 for I4_G32 with FP32 scales).
     [[nodiscard]] double weight_bytes(double bytes_per_param) const noexcept;
 
     /// KV-cache memory consumed by a single token across all layers (K + V):

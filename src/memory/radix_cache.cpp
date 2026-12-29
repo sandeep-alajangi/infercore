@@ -134,6 +134,7 @@ RadixPrefixCache::RadixNode* RadixPrefixCache::split_node(RadixNode* node, size_
     upper->kv_blocks.assign(node->kv_blocks.begin(),
                             node->kv_blocks.begin() + static_cast<std::ptrdiff_t>(split_idx));
     upper->pin_count = node->pin_count;  // Every active request pinned at/below `node` passes through `upper`.
+    upper->direct_pins = 0;              // Direct pin handles stay attached to `node` (which keeps its ID).
     upper->last_access_tick = node->last_access_tick;
     upper->hit_count = node->hit_count;
     upper->depth_blocks = parent->depth_blocks + split_idx;
@@ -179,6 +180,7 @@ PrefixMatchResult RadixPrefixCache::match_prefix(std::span<const int32_t> tokens
         chunk_into_block_keys(tokens, block_size_, max_matchable_blocks);
 
     RadixNode* cur = root_.get();
+    RadixNode* touch_target = root_.get();
     size_t q_idx = 0;
 
     while (q_idx < query_keys.size()) {
@@ -200,6 +202,7 @@ PrefixMatchResult RadixPrefixCache::match_prefix(std::span<const int32_t> tokens
                                          child->kv_blocks.begin(), child->kv_blocks.end());
             q_idx += matched_in_edge;
             cur = child;
+            touch_target = child;
         } else {
             // Partial match inside compressed edge: split if pinning so pin_count stays exact!
             if (pin && matched_in_edge > 0) {
@@ -207,10 +210,15 @@ PrefixMatchResult RadixPrefixCache::match_prefix(std::span<const int32_t> tokens
                 result.matched_blocks.insert(result.matched_blocks.end(),
                                              upper->kv_blocks.begin(), upper->kv_blocks.end());
                 cur = upper;
+                touch_target = upper;
             } else {
                 result.matched_blocks.insert(
                     result.matched_blocks.end(), child->kv_blocks.begin(),
                     child->kv_blocks.begin() + static_cast<std::ptrdiff_t>(matched_in_edge));
+                if (matched_in_edge > 0) {
+                    // Refresh LRU recency on the partially matched child node too.
+                    touch_target = child;
+                }
             }
             q_idx += matched_in_edge;
             break;
@@ -221,8 +229,9 @@ PrefixMatchResult RadixPrefixCache::match_prefix(std::span<const int32_t> tokens
     if (!result.matched_blocks.empty()) {
         ++prefix_hits_;
         saved_prefill_tokens_ += result.matched_tokens;
-        touch_to_root(cur);
+        touch_to_root(touch_target);
         if (pin && cur != root_.get()) {
+            ++cur->direct_pins;
             pin_to_root(cur);
             result.pinned_handle = cur->id;
         }
@@ -254,8 +263,17 @@ size_t RadixPrefixCache::insert_prefix(std::span<const int32_t> tokens,
             leaf->key_blocks.assign(keys.begin() + static_cast<std::ptrdiff_t>(idx), keys.end());
             leaf->kv_blocks.assign(physical_blocks.begin() + static_cast<std::ptrdiff_t>(idx),
                                    physical_blocks.begin() + static_cast<std::ptrdiff_t>(keys.size()));
-            for (BlockId bid : leaf->kv_blocks) {
-                kv_cache_.retain_block(bid);
+            size_t retained = 0;
+            try {
+                for (BlockId bid : leaf->kv_blocks) {
+                    kv_cache_.retain_block(bid);
+                    ++retained;
+                }
+            } catch (...) {
+                for (size_t ri = 0; ri < retained; ++ri) {
+                    kv_cache_.release_block(leaf->kv_blocks[ri]);
+                }
+                throw;
             }
             leaf->last_access_tick = ++clock_tick_;
             leaf->hit_count = 1;
@@ -304,15 +322,21 @@ void RadixPrefixCache::unpin(RadixNodeHandle handle) {
     if (it == id_index_.end()) {
         throw std::out_of_range("RadixPrefixCache::unpin unknown node handle");
     }
-    unpin_to_root(it->second);
+    RadixNode* node = it->second;
+    if (node->direct_pins == 0) {
+        throw std::logic_error("RadixPrefixCache::unpin called on handle with zero direct pins (double-unpin)");
+    }
+    --node->direct_pins;
+    unpin_to_root(node);
 }
 
 double RadixPrefixCache::retention_score(const RadixNode* leaf) const noexcept {
     // Lower score => evicted FIRST.
-    // Combines recency (last_access_tick) with cost-aware reuse bonus (hit_count & prefix length).
+    // Combines recency (last_access_tick) with cost-aware reuse bonus (hit_count, edge size, and prefix depth).
+    const double recompute_weight =
+        static_cast<double>(leaf->key_blocks.size()) + 0.25 * static_cast<double>(leaf->depth_blocks);
     const double reuse_bonus =
-        cost_weight_ * std::log2(1.0 + static_cast<double>(leaf->hit_count)) *
-        static_cast<double>(leaf->key_blocks.size());
+        cost_weight_ * std::log2(1.0 + static_cast<double>(leaf->hit_count)) * recompute_weight;
     return static_cast<double>(leaf->last_access_tick) + reuse_bonus;
 }
 

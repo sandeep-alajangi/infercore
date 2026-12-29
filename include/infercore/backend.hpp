@@ -30,6 +30,7 @@ struct QuantizedMatrixI8 {
     int64_t rows = 0;
     int64_t cols = 0;
     int64_t group_size = 32;
+    uint64_t cache_id = 0;       // Unique monotonic ID for GPU persistent buffer caching
     std::vector<int8_t> data;    // [rows * cols]
     std::vector<float> scales;   // [rows * (cols / group_size)]
 
@@ -51,6 +52,7 @@ struct QuantizedMatrixI4 {
     int64_t rows = 0;
     int64_t cols = 0;
     int64_t group_size = 32;
+    uint64_t cache_id = 0;        // Unique monotonic ID for GPU persistent buffer caching
     std::vector<uint8_t> packed;  // [rows * (cols / 2)]
     std::vector<float> scales;    // [rows * (cols / group_size)]
 
@@ -67,10 +69,14 @@ struct QuantizedMatrixI4 {
 struct MatrixF16 {
     int64_t rows = 0;
     int64_t cols = 0;
+    uint64_t cache_id = 0;       // Unique monotonic ID for GPU persistent buffer caching
     std::vector<uint16_t> data;  // [rows * cols]
 
     [[nodiscard]] size_t nbytes() const noexcept { return data.size() * sizeof(uint16_t); }
 };
+
+/// Monotonic cache ID allocator for immutable weight matrices.
+[[nodiscard]] uint64_t allocate_matrix_cache_id() noexcept;
 
 /// Quantization and conversion helpers.
 [[nodiscard]] MatrixF16 convert_to_f16_matrix(const TensorView& weight);

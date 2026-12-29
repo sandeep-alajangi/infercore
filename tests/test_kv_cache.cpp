@@ -171,4 +171,46 @@ INFERCORE_TEST(paged_kv_preemption_swap_and_recompute) {
     EXPECT_TRUE(m.bytes_swapped_out > 0 && m.bytes_swapped_out == m.bytes_swapped_in);
 }
 
+INFERCORE_TEST(paged_kv_bounds_checks_and_prefix_rollback_regressions) {
+    const ModelConfig cfg = ModelConfig::tiny_test();
+    PagedKVCache paged(cfg, /*num_blocks=*/8, /*block_size=*/16);
+    paged.create_sequence(1);
+    EXPECT_TRUE(paged.append_slots(1, 10));
+
+    std::vector<float> kv_dummy(static_cast<size_t>(cfg.kv_dim()), 1.0f);
+    std::vector<float> q_dummy(static_cast<size_t>(cfg.q_dim()), 1.0f);
+    std::vector<float> o_dummy(static_cast<size_t>(cfg.q_dim()), 0.0f);
+
+    auto expect_throws = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    };
+
+    // Negative / out-of-range token_pos and layer bounds checks
+    expect_throws([&]() { paged.write_kv(1, 0, -1, kv_dummy.data(), kv_dummy.data()); });
+    expect_throws([&]() { paged.write_kv(1, 0, 10, kv_dummy.data(), kv_dummy.data()); });
+    expect_throws([&]() { paged.write_kv(1, -1, 0, kv_dummy.data(), kv_dummy.data()); });
+    expect_throws([&]() { paged.write_kv(1, cfg.num_hidden_layers, 0, kv_dummy.data(), kv_dummy.data()); });
+    expect_throws([&]() { (void)paged.read_k(1, 0, -1); });
+    expect_throws([&]() { (void)paged.read_v(1, cfg.num_hidden_layers, 0); });
+    expect_throws([&]() { paged.paged_gqa_attention_step(1, -1, q_dummy.data(), 5, o_dummy.data()); });
+    expect_throws([&]() { paged.paged_gqa_attention_step(1, cfg.num_hidden_layers, q_dummy.data(), 5, o_dummy.data()); });
+
+    // Negative prefix_tokens rejected
+    const BlockId valid_blk = paged.block_table(1).blocks[0];
+    expect_throws([&]() { paged.create_sequence_with_prefix(2, std::span<const BlockId>(&valid_blk, 1), -5); });
+
+    // Mid-loop invalid BlockId rolls back already-retained ref_count (no refcount leak!)
+    const uint32_t rc_before = paged.ref_count(valid_blk);
+    const std::vector<BlockId> bad_prefix = {valid_blk, 9999};
+    expect_throws([&]() { paged.create_sequence_with_prefix(3, bad_prefix, 32); });
+    EXPECT_EQ(paged.ref_count(valid_blk), rc_before);
+    EXPECT_TRUE(!paged.has_sequence(3));
+}
+
 INFERCORE_TEST_MAIN()

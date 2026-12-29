@@ -82,16 +82,19 @@ __global__ void gemv_f16_kernel(const float* __restrict__ x,
     const __half* wrow = w + static_cast<size_t>(row) * cols;
     float acc = 0.0f;
 
-    const int cols2 = cols >> 1;
-    const __half2* w2 = reinterpret_cast<const __half2*>(wrow);
-    const float2* x2 = reinterpret_cast<const float2*>(x);
-    for (int j = lane; j < cols2; j += 32) {
-        const float2 wf = __half22float2(w2[j]);
-        const float2 xf = x2[j];
-        acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
-    }
-    if ((cols & 1) && lane == 0) {
-        acc = fmaf(__half2float(wrow[cols - 1]), x[cols - 1], acc);
+    if ((cols & 1) == 0) {
+        const int cols2 = cols >> 1;
+        const __half2* w2 = reinterpret_cast<const __half2*>(wrow);
+        const float2* x2 = reinterpret_cast<const float2*>(x);
+        for (int j = lane; j < cols2; j += 32) {
+            const float2 wf = __half22float2(w2[j]);
+            const float2 xf = x2[j];
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+    } else {
+        for (int j = lane; j < cols; j += 32) {
+            acc = fmaf(__half2float(wrow[j]), x[j], acc);
+        }
     }
 
     acc = warp_reduce_sum(acc);
@@ -145,8 +148,8 @@ __global__ void flash_attention_causal_f32_kernel(const float* __restrict__ Q,
                                                   int head_dim,
                                                   int query_pos_offset,
                                                   float scale) {
-    const int qh = blockIdx.x;
-    const int qi = blockIdx.y;
+    const int qi = blockIdx.x;
+    const int qh = blockIdx.y;
     const int lane = threadIdx.x;
     if (qh >= num_q_heads || qi >= seq_q) return;
 
@@ -159,9 +162,17 @@ __global__ void flash_attention_causal_f32_kernel(const float* __restrict__ Q,
     const float* q_ptr = Q + qi * q_stride + static_cast<size_t>(qh) * head_dim;
     float* o_ptr = O + qi * q_stride + static_cast<size_t>(qh) * head_dim;
 
+    const int chunks = (head_dim + 31) >> 5;
+    if (max_kv < 0) {
+        for (int c = 0; c < chunks; ++c) {
+            const int d = c * 32 + lane;
+            if (d < head_dim) o_ptr[d] = 0.0f;
+        }
+        return;
+    }
+
     float q_reg[8];
     float o_reg[8];
-    const int chunks = (head_dim + 31) >> 5;
     for (int c = 0; c < chunks; ++c) {
         const int d = c * 32 + lane;
         q_reg[c] = (d < head_dim) ? q_ptr[d] : 0.0f;
@@ -227,21 +238,32 @@ extern "C" {
 
 int infercore_cuda_rmsnorm(const float* d_x, const float* d_w, float* d_out,
                            int num_rows, int dim, float eps) {
+    if (num_rows <= 0 || dim <= 0) return static_cast<int>(cudaErrorInvalidValue);
     rmsnorm_f32_kernel<<<num_rows, 256>>>(d_x, d_w, d_out, dim, eps);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
     return static_cast<int>(cudaDeviceSynchronize());
 }
 
 int infercore_cuda_gemv_f16(const float* d_x, const uint16_t* d_w, float* d_y,
                             int rows, int cols) {
+    if (rows <= 0 || cols <= 0) return static_cast<int>(cudaErrorInvalidValue);
     const int blocks = (rows + 3) / 4;
     gemv_f16_kernel<<<blocks, 128>>>(d_x, reinterpret_cast<const __half*>(d_w), d_y, rows, cols);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
     return static_cast<int>(cudaDeviceSynchronize());
 }
 
 int infercore_cuda_gemv_i4(const float* d_x, const uint8_t* d_packed, const float* d_scales,
                            float* d_y, int rows, int cols, int group_size) {
+    if (rows <= 0 || cols <= 0 || group_size <= 0 || (cols % group_size) != 0 || (group_size & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     const int blocks = (rows + 3) / 4;
     gemv_i4_group_kernel<<<blocks, 128>>>(d_x, d_packed, d_scales, d_y, rows, cols, group_size);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
     return static_cast<int>(cudaDeviceSynchronize());
 }
 
@@ -249,12 +271,19 @@ int infercore_cuda_flash_attention_causal(const float* d_q, const float* d_k, co
                                           float* d_o, int seq_q, int seq_kv,
                                           int num_q_heads, int num_kv_heads,
                                           int head_dim, int query_pos_offset) {
-    dim3 grid(num_q_heads, seq_q, 1);
+    if (seq_q <= 0 || seq_kv <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+        head_dim <= 0 || head_dim > 256 || (num_q_heads % num_kv_heads) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    // Put seq_q on gridDim.x (2^31-1 limit) and num_q_heads on gridDim.y (65535 limit).
+    dim3 grid(static_cast<unsigned>(seq_q), static_cast<unsigned>(num_q_heads), 1);
     dim3 block(32, 1, 1);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     flash_attention_causal_f32_kernel<<<grid, block>>>(
         d_q, d_k, d_v, d_o, seq_q, seq_kv, num_q_heads, num_kv_heads,
         head_dim, query_pos_offset, scale);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
     return static_cast<int>(cudaDeviceSynchronize());
 }
 

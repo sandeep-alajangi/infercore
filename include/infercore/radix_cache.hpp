@@ -120,7 +120,8 @@ private:
         std::vector<TokenBlockKey> key_blocks;  // Edge label (length m >= 1, empty for root)
         std::vector<BlockId> kv_blocks;         // Physical KV BlockIds (length m)
         std::unordered_map<TokenBlockKey, std::unique_ptr<RadixNode>, TokenBlockKeyHash> children;
-        uint32_t pin_count = 0;
+        uint32_t pin_count = 0;     // Total active pins at this node or in its subtree
+        uint32_t direct_pins = 0;   // Pins acquired directly on this exact node handle
         uint64_t last_access_tick = 0;
         uint64_t hit_count = 0;
         size_t depth_blocks = 0;  // Cumulative blocks from root to end of this node

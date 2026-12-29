@@ -49,10 +49,12 @@ struct InferenceRequest {
     double completion_time_ms = -1.0;
     std::vector<double> token_timestamps_ms;  // Includes first token + every subsequent decode token
 
+    [[nodiscard]] size_t target_prefill_tokens() const noexcept {
+        return prompt_tokens.size() + output_tokens.size();
+    }
     [[nodiscard]] size_t uncomputed_prompt_tokens() const noexcept {
-        return (prompt_tokens.size() > prompt_tokens_computed)
-                   ? (prompt_tokens.size() - prompt_tokens_computed)
-                   : 0;
+        const size_t target = target_prefill_tokens();
+        return (target > prompt_tokens_computed) ? (target - prompt_tokens_computed) : 0;
     }
     [[nodiscard]] double ttft_ms() const noexcept {
         return (first_token_time_ms >= arrival_time_ms) ? (first_token_time_ms - arrival_time_ms) : 0.0;
@@ -154,12 +156,15 @@ public:
 private:
     bool ensure_kv_capacity_for(SequenceId target_seq,
                                 int64_t tokens_needed,
+                                size_t min_preemptable_decode_idx,
                                 size_t& radix_evicted,
                                 size_t& preemptions);
     bool ensure_free_blocks(size_t blocks_needed,
                             SequenceId protected_seq,
+                            size_t min_preemptable_decode_idx,
                             size_t& radix_evicted,
                             size_t& preemptions);
+    void preempt_request(SequenceId victim_id, size_t& preemptions);
     void release_request_resources(InferenceRequest& req);
 
     PagedKVCache& kv_cache_;

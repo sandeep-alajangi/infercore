@@ -13,12 +13,15 @@
 #include <thread>
 #include <vector>
 
+#include "infercore/backend.hpp"
+#include "infercore/engine.hpp"
 #include "infercore/http_server.hpp"
 #include "infercore/json_min.hpp"
 #include "infercore/kv_cache.hpp"
 #include "infercore/radix_cache.hpp"
 #include "infercore/scheduler.hpp"
 #include "infercore/telemetry.hpp"
+#include "infercore/transformer.hpp"
 
 using namespace infercore;
 
@@ -280,6 +283,171 @@ INFERCORE_TEST(http_server_inferz_and_v1_completions_roundtrip) {
 
     server.stop();
     EXPECT_TRUE(!server.is_running());
+}
+
+INFERCORE_TEST(scheduler_swap_livelock_and_recompute_preservation_regressions) {
+    const ModelConfig cfg = ModelConfig::tiny_test();
+
+    // 1. Tight 4-block pool under SwapToHostRam: 2 sequences each needing 3 blocks (16 prompt + 24 decode = 40 toks).
+    //    Previously caused swap-in/preempt livelock! Now MUST complete both cleanly in bounded steps.
+    {
+        PagedKVCache kv(cfg, /*num_blocks=*/4, /*block_size=*/16);
+        SchedulerConfig sc;
+        sc.enable_chunked_prefill = true;
+        sc.enable_prefix_cache = false;
+        sc.max_num_batched_tokens = 64;
+        sc.preemption_policy = PreemptionPolicy::SwapToHostRam;
+        ContinuousBatchScheduler sched(kv, nullptr, sc);
+
+        const SequenceId s1 = sched.submit_request(make_prompt(10, 16), /*max_new=*/24, 0.0);
+        const SequenceId s2 = sched.submit_request(make_prompt(50, 16), /*max_new=*/24, 0.0);
+
+        double now = 0.0;
+        int steps = 0;
+        while (sched.has_pending_work() && steps < 120) {
+            ScheduledBatch b = sched.schedule_step(now);
+            EXPECT_TRUE(!b.empty());
+            now += 10.0;
+            sched.complete_step(b, now);
+            ++steps;
+        }
+        EXPECT_TRUE(!sched.has_pending_work());
+        EXPECT_EQ(sched.metrics().total_completed, 2u);
+        EXPECT_EQ(sched.request(s1).output_tokens.size(), 24u);
+        EXPECT_EQ(sched.request(s2).output_tokens.size(), 24u);
+        EXPECT_EQ(kv.free_block_count(), 4u);
+    }
+
+    // 2. Tight 3-block pool under PreemptionPolicy::Recompute:
+    //    Verifies prompt_tokens remain immutable, output_tokens preserve exact count, and TTFT is not overwritten!
+    {
+        PagedKVCache kv(cfg, /*num_blocks=*/3, /*block_size=*/16);
+        SchedulerConfig sc;
+        sc.enable_chunked_prefill = true;
+        sc.enable_prefix_cache = false;
+        sc.max_num_batched_tokens = 64;
+        sc.preemption_policy = PreemptionPolicy::Recompute;
+        ContinuousBatchScheduler sched(kv, nullptr, sc);
+
+        const auto p1 = make_prompt(100, 16);
+        const auto p2 = make_prompt(200, 16);
+        const SequenceId s1 = sched.submit_request(p1, /*max_new=*/20, 0.0);
+        const SequenceId s2 = sched.submit_request(p2, /*max_new=*/20, 0.0);
+
+        double now = 0.0;
+        double s2_first_tok_seen = -1.0;
+        int steps = 0;
+        while (sched.has_pending_work() && steps < 150) {
+            ScheduledBatch b = sched.schedule_step(now);
+            EXPECT_TRUE(!b.empty());
+            now += 10.0;
+            sched.complete_step(b, now);
+            if (s2_first_tok_seen < 0.0 && sched.request(s2).first_token_time_ms >= 0.0) {
+                s2_first_tok_seen = sched.request(s2).first_token_time_ms;
+            }
+            ++steps;
+        }
+        EXPECT_TRUE(!sched.has_pending_work());
+        EXPECT_TRUE(sched.metrics().total_preemptions > 0u);
+        EXPECT_EQ(sched.metrics().total_completed, 2u);
+        EXPECT_TRUE(sched.request(s1).prompt_tokens == p1);
+        EXPECT_TRUE(sched.request(s2).prompt_tokens == p2);
+        EXPECT_EQ(sched.request(s1).output_tokens.size(), 20u);
+        EXPECT_EQ(sched.request(s2).output_tokens.size(), 20u);
+        EXPECT_NEAR(sched.request(s2).first_token_time_ms, s2_first_tok_seen, 1e-6);
+        EXPECT_EQ(kv.free_block_count(), 3u);
+    }
+}
+
+INFERCORE_TEST(perfetto_multiproducer_http_hardening_and_engine_bounds_regressions) {
+    // 1. Multi-producer PerfettoTracer stress test (TSan verified)
+    {
+        PerfettoTracer tracer(512);
+        std::vector<std::thread> producers;
+        for (uint32_t t = 0; t < 4; ++t) {
+            producers.emplace_back([&tracer, t]() {
+                for (uint32_t i = 0; i < 500; ++i) {
+                    tracer.record_span("stress", "span", i * 10, 5, t + 1, i, 1, 1);
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+        const std::string j = tracer.to_chrome_trace_json();
+        EXPECT_TRUE(parse_json(j).at("traceEvents").as_array().size() > 10u);
+    }
+
+    // 2. HTTP hardening: Content-Length overflow -> 413, truncated body -> 400, XSS escaped in /inferz!
+    {
+        InferzHttpServer server(
+            []() {
+                InferzSnapshot s;
+                s.model_name = "<script>alert(1)</script>";
+                s.backend_name = "cpu&metal\"'";
+                s.roofline.recommendation = "<img src=x onerror=alert(1)>";
+                return s;
+            },
+            [](const CompletionRequest&) { return CompletionResponse{}; });
+        server.start("127.0.0.1", 0);
+        const uint16_t port = server.bound_port();
+
+        // 2a. Oversized Content-Length -> 413
+        const std::string r413 = http_exchange(
+            port,
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999\r\n\r\n{}");
+        EXPECT_TRUE(r413.find("413 Payload Too Large") != std::string::npos);
+
+        // 2b. Truncated body (Content-Length: 100 but only 5 bytes sent) -> 400
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        const std::string partial =
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{\"a\":";
+        (void)::send(fd, partial.data(), partial.size(), 0);
+        ::shutdown(fd, SHUT_WR);
+        std::string r400;
+        char buf[1024];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            r400.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        EXPECT_TRUE(r400.find("400 Bad Request") != std::string::npos);
+
+        // 2c. XSS escaping in /inferz HTML
+        const std::string html = http_exchange(port, "GET /inferz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_TRUE(html.find("<script>") == std::string::npos);
+        EXPECT_TRUE(html.find("&lt;script&gt;alert(1)&lt;/script&gt;") != std::string::npos);
+        EXPECT_TRUE(html.find("&lt;img src=x onerror=alert(1)&gt;") != std::string::npos);
+
+        server.stop();
+    }
+
+    // 3. AcceleratedEngine bounds checks on invalid token_id and pos >= max_seq_len
+    {
+        const ModelConfig cfg = ModelConfig::tiny_test();
+        const TransformerModel m = TransformerModel::create_synthetic(cfg, 7);
+        auto cpu = create_cpu_backend(2);
+        AcceleratedEngine eng(m, *cpu, WeightPrecision::F32_AMX);
+        ContiguousKVCache kv(cfg, 8);
+        std::vector<float> logits;
+
+        bool threw_tok = false;
+        try { eng.forward_token(static_cast<int32_t>(cfg.vocab_size), 0, kv, logits); } catch (const std::out_of_range&) { threw_tok = true; }
+        EXPECT_TRUE(threw_tok);
+
+        bool threw_pos = false;
+        try { eng.forward_token(1, 8, kv, logits); } catch (const std::out_of_range&) { threw_pos = true; }
+        EXPECT_TRUE(threw_pos);
+
+        bool threw_pref = false;
+        const std::vector<int32_t> p = {1, 2, 3, 4};
+        try { eng.forward_prefill(p, 6, kv, logits); } catch (const std::out_of_range&) { threw_pref = true; }
+        EXPECT_TRUE(threw_pref);
+    }
 }
 
 INFERCORE_TEST_MAIN()

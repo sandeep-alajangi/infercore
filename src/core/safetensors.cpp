@@ -128,14 +128,12 @@ SafetensorsFile SafetensorsFile::open(const std::filesystem::path& path) {
 
         const auto& shape_arr = val.at("shape").as_array();
         entry.shape.reserve(shape_arr.size());
-        size_t numel = 1;
         for (const auto& dim_val : shape_arr) {
             const int64_t d = dim_val.as_int();
             if (d < 0) throw std::runtime_error("Negative shape dim in safetensors: " + name);
             entry.shape.push_back(d);
-            numel *= static_cast<size_t>(d);
         }
-        if (entry.shape.empty()) numel = 0;
+        const size_t numel = compute_shape_numel(entry.shape);
 
         const auto& offsets = val.at("data_offsets").as_array();
         if (offsets.size() != 2) {

@@ -1,7 +1,7 @@
 {
   "model": "Qwen2.5-1.5B-Instruct",
   "prompt_token_count": 34,
-  "pytorch_ref_ms": 312.60791700333357,
+  "pytorch_ref_ms": 324.04112501535565,
   "logit_comparisons": {
     "cpu_f32_amx": {
       "max_abs_err": 0.0002467632293701172,
@@ -11,7 +11,7 @@
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 197.667
+      "prefill_ms": 193.477
     },
     "metal_f16": {
       "max_abs_err": 0.00025016069412231445,
@@ -21,7 +21,7 @@
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1673.902
+      "prefill_ms": 1654.538
     },
     "metal_i8_g32": {
       "max_abs_err": 0.2741279602050781,
@@ -31,7 +31,7 @@
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1368.347
+      "prefill_ms": 1359.923
     },
     "metal_i4_g32": {
       "max_abs_err": 6.158779144287109,
@@ -41,7 +41,7 @@
       "got_top1": 785,
       "top1_match": true,
       "top5_overlap": 5,
-      "prefill_ms": 1444.794
+      "prefill_ms": 1408.378
     }
   },
   "generation_samples": {
@@ -57,8 +57,8 @@
         151645
       ],
       "decoded_text": "The capital of France is Paris.",
-      "prefill_ms": 1653.841,
-      "decode_tok_per_sec": 16.451
+      "prefill_ms": 1684.365,
+      "decode_tok_per_sec": 16.385
     },
     "metal_i4_g32": {
       "generated_tokens": [
@@ -72,8 +72,8 @@
         151645
       ],
       "decoded_text": "The capital of France is Paris.",
-      "prefill_ms": 1408.786,
-      "decode_tok_per_sec": 18.519
+      "prefill_ms": 1410.288,
+      "decode_tok_per_sec": 18.709
     }
   }
 }

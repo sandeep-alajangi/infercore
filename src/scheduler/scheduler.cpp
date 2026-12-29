@@ -57,8 +57,32 @@ bool ContinuousBatchScheduler::has_pending_work() const noexcept {
            !running_prefill_.empty() || !swapped_queue_.empty();
 }
 
+void ContinuousBatchScheduler::preempt_request(SequenceId victim_id, size_t& preemptions) {
+    InferenceRequest& victim = requests_.at(victim_id);
+    if (radix_cache_ != nullptr && victim.pinned_prefix_handle != kInvalidRadixHandle) {
+        radix_cache_->unpin(victim.pinned_prefix_handle);
+        victim.pinned_prefix_handle = kInvalidRadixHandle;
+    }
+    kv_cache_.preempt_sequence(victim_id, config_.preemption_policy);
+    ++preemptions;
+    ++total_preemptions_;
+
+    if (config_.preemption_policy == PreemptionPolicy::SwapToHostRam) {
+        victim.state = RequestState::Swapped;
+        swapped_queue_.push_front(victim_id);
+    } else {
+        // Recompute: preserve immutable `prompt_tokens`, already-generated `output_tokens`,
+        // original `max_new_tokens`, and `first_token_time_ms`; simply reset KV progress to 0!
+        kv_cache_.free_sequence(victim_id);
+        victim.prompt_tokens_computed = 0;
+        victim.state = RequestState::Waiting;
+        waiting_queue_.push_front(victim_id);
+    }
+}
+
 bool ContinuousBatchScheduler::ensure_free_blocks(size_t blocks_needed,
                                                   SequenceId protected_seq,
+                                                  size_t min_preemptable_decode_idx,
                                                   size_t& radix_evicted,
                                                   size_t& preemptions) {
     if (kv_cache_.free_block_count() >= blocks_needed) {
@@ -74,70 +98,54 @@ bool ContinuousBatchScheduler::ensure_free_blocks(size_t blocks_needed,
         return true;
     }
 
-    // 2. LIFO preemption: evict most-recently-admitted running sequence (preferring running_prefill_ then running_decode_).
-    auto try_preempt_from = [&](std::vector<SequenceId>& vec) -> bool {
-        while (kv_cache_.free_block_count() < blocks_needed && !vec.empty()) {
-            // Find last element != protected_seq.
-            auto it = vec.end();
-            while (it != vec.begin()) {
-                --it;
-                if (*it != protected_seq) break;
-            }
-            if (*it == protected_seq) return false;
+    // 2. LIFO preemption: evict most-recently-admitted running prefill, then unscheduled running decode.
+    while (kv_cache_.free_block_count() < blocks_needed && !running_prefill_.empty()) {
+        auto it = running_prefill_.end();
+        while (it != running_prefill_.begin()) {
+            --it;
+            if (*it != protected_seq) break;
+        }
+        if (*it == protected_seq) break;
+        const SequenceId victim_id = *it;
+        running_prefill_.erase(it);
+        preempt_request(victim_id, preemptions);
+    }
+    if (kv_cache_.free_block_count() >= blocks_needed) {
+        return true;
+    }
 
-            const SequenceId victim_id = *it;
-            vec.erase(it);
-            InferenceRequest& victim = requests_.at(victim_id);
-            if (radix_cache_ != nullptr && victim.pinned_prefix_handle != kInvalidRadixHandle) {
-                radix_cache_->unpin(victim.pinned_prefix_handle);
-                victim.pinned_prefix_handle = kInvalidRadixHandle;
-            }
-            kv_cache_.preempt_sequence(victim_id, config_.preemption_policy);
-            ++preemptions;
-            ++total_preemptions_;
-
-            if (config_.preemption_policy == PreemptionPolicy::SwapToHostRam) {
-                victim.state = RequestState::Swapped;
-                swapped_queue_.push_front(victim_id);
-            } else {
-                // Recompute: prepend already-generated output tokens to prompt and re-queue for prefill!
-                if (!victim.output_tokens.empty()) {
-                    victim.prompt_tokens.insert(victim.prompt_tokens.end(),
-                                                victim.output_tokens.begin(),
-                                                victim.output_tokens.end());
-                    victim.max_new_tokens = std::max<int32_t>(
-                        1, victim.max_new_tokens - static_cast<int32_t>(victim.output_tokens.size()));
-                    victim.output_tokens.clear();
-                }
-                kv_cache_.free_sequence(victim_id);
-                victim.prompt_tokens_computed = 0;
-                victim.state = RequestState::Waiting;
-                waiting_queue_.push_front(victim_id);
+    // Only preempt running decodes at index >= min_preemptable_decode_idx so already-scheduled
+    // decode items in the current step are never invalidated mid-step.
+    while (kv_cache_.free_block_count() < blocks_needed &&
+           running_decode_.size() > min_preemptable_decode_idx) {
+        size_t victim_idx = running_decode_.size();
+        bool found = false;
+        for (size_t idx = running_decode_.size(); idx > min_preemptable_decode_idx; --idx) {
+            if (running_decode_[idx - 1] != protected_seq) {
+                victim_idx = idx - 1;
+                found = true;
+                break;
             }
         }
-        return kv_cache_.free_block_count() >= blocks_needed;
-    };
-
-    if (try_preempt_from(running_prefill_)) return true;
-    if (try_preempt_from(running_decode_)) return true;
+        if (!found) break;
+        const SequenceId victim_id = running_decode_[victim_idx];
+        running_decode_.erase(running_decode_.begin() + static_cast<std::ptrdiff_t>(victim_idx));
+        preempt_request(victim_id, preemptions);
+    }
     return kv_cache_.free_block_count() >= blocks_needed;
 }
 
 bool ContinuousBatchScheduler::ensure_kv_capacity_for(SequenceId target_seq,
                                                       int64_t tokens_needed,
+                                                      size_t min_preemptable_decode_idx,
                                                       size_t& radix_evicted,
                                                       size_t& preemptions) {
     if (kv_cache_.can_append(target_seq, tokens_needed)) {
         return true;
     }
-    const auto& bt = kv_cache_.block_table(target_seq);
-    const size_t new_blocks =
-        static_cast<size_t>((bt.num_tokens + tokens_needed + kv_cache_.block_size() - 1) /
-                            kv_cache_.block_size());
-    const size_t blocks_needed = (new_blocks > bt.blocks.size()) ? (new_blocks - bt.blocks.size() + 1) : 1;
-    if (!ensure_free_blocks(blocks_needed, target_seq, radix_evicted, preemptions)) {
-        return false;
-    }
+    const size_t blocks_needed = kv_cache_.blocks_needed_for_append(target_seq, tokens_needed);
+    (void)ensure_free_blocks(blocks_needed, target_seq, min_preemptable_decode_idx,
+                             radix_evicted, preemptions);
     return kv_cache_.can_append(target_seq, tokens_needed);
 }
 
@@ -153,37 +161,24 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
     size_t remaining_budget = token_budget;
 
     // -------------------------------------------------------------------------
-    // Phase 1: Resume swapped-out sequences if KV pool has recovered free blocks.
-    // -------------------------------------------------------------------------
-    while (!swapped_queue_.empty() &&
-           (running_decode_.size() + running_prefill_.size()) < config_.max_running_sequences) {
-        const SequenceId sid = swapped_queue_.front();
-        if (!kv_cache_.swap_in_sequence(sid)) {
-            break;
-        }
-        swapped_queue_.pop_front();
-        InferenceRequest& req = requests_.at(sid);
-        if (req.uncomputed_prompt_tokens() == 0) {
-            req.state = RequestState::RunningDecode;
-            running_decode_.push_back(sid);
-        } else {
-            req.state = RequestState::RunningPrefill;
-            running_prefill_.push_back(sid);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase 2: Prioritize ALL active decode sequences (1 token each -> prevents
-    //          decode generation stalls / ITL spikes!).
+    // Phase 1: Prioritize ALL active decode sequences FIRST (1 token each ->
+    //          prevents decode generation stalls AND avoids swap-in livelock!).
     // -------------------------------------------------------------------------
     size_t i = 0;
     while (i < running_decode_.size() && remaining_budget > 0) {
         const SequenceId sid = running_decode_[i];
-        if (!ensure_kv_capacity_for(sid, 1, batch.radix_blocks_evicted, batch.preemptions_triggered)) {
+        if (!ensure_kv_capacity_for(sid, 1, /*min_preemptable_decode_idx=*/i + 1,
+                                    batch.radix_blocks_evicted, batch.preemptions_triggered)) {
+            // If earlier decodes already took all blocks this step, preempt `sid` itself so
+            // earlier sequences can finish and free blocks (guarantees livelock-free progress).
+            if (i > 0) {
+                running_decode_.erase(running_decode_.begin() + static_cast<std::ptrdiff_t>(i));
+                preempt_request(sid, batch.preemptions_triggered);
+                continue;
+            }
             ++i;
             continue;
         }
-        // `sid` could have been preempted only if it wasn't protected; it WAS protected so still valid.
         if (!kv_cache_.append_slots(sid, 1)) {
             ++i;
             continue;
@@ -196,55 +191,103 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
     }
 
     // -------------------------------------------------------------------------
+    // Phase 2: Resume swapped-out sequences ONLY when sufficient headroom exists
+    //          so we do not immediately re-preempt them on the very next decode step!
+    // -------------------------------------------------------------------------
+    while (!swapped_queue_.empty() &&
+           (running_decode_.size() + running_prefill_.size()) < config_.max_running_sequences) {
+        const SequenceId sid = swapped_queue_.front();
+        const size_t sw_blocks = kv_cache_.swapped_block_count(sid);
+        const size_t headroom = running_decode_.empty() ? 0 : running_decode_.size();
+        const size_t required_free = sw_blocks + headroom;
+        if (kv_cache_.free_block_count() < required_free && radix_cache_ != nullptr) {
+            batch.radix_blocks_evicted +=
+                radix_cache_->evict(required_free - kv_cache_.free_block_count());
+        }
+        if (kv_cache_.free_block_count() < required_free) {
+            break;
+        }
+        if (!kv_cache_.swap_in_sequence(sid)) {
+            break;
+        }
+        swapped_queue_.pop_front();
+        InferenceRequest& req = requests_.at(sid);
+        if (req.uncomputed_prompt_tokens() == 0) {
+            req.state = RequestState::RunningDecode;
+            running_decode_.push_back(sid);
+            // Also schedule 1 decode token immediately if budget & KV allow so swapped-in seq makes progress now.
+            if (remaining_budget > 0 && kv_cache_.can_append(sid, 1) && kv_cache_.append_slots(sid, 1)) {
+                const auto& bt = kv_cache_.block_table(sid);
+                batch.decodes.push_back(ScheduledDecodeItem{sid, static_cast<size_t>(bt.num_tokens - 1)});
+                ++batch.total_decode_tokens;
+                --remaining_budget;
+            }
+        } else {
+            req.state = RequestState::RunningPrefill;
+            running_prefill_.push_back(sid);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Phase 3: Piggyback prefill chunks onto remaining token budget!
-    //   - Sarathi chunked prefill (`enable_chunked_prefill=true`): slices prompts
-    //     to `min(uncomputed, remaining_budget)` so decode latency stays smooth.
-    //   - Unchunked baseline (`enable_chunked_prefill=false`): admits entire prompt
-    //     atomically (ignoring budget cap once admitted -> creates classic decode stall!).
     // -------------------------------------------------------------------------
     // 3a. Continue already-started RunningPrefill requests first.
-    for (SequenceId sid : running_prefill_) {
+    size_t pi = 0;
+    while (pi < running_prefill_.size()) {
         if (config_.enable_chunked_prefill && remaining_budget == 0) break;
+        const SequenceId sid = running_prefill_[pi];
         InferenceRequest& req = requests_.at(sid);
         const size_t uncomputed = req.uncomputed_prompt_tokens();
-        if (uncomputed == 0) continue;
+        if (uncomputed == 0) {
+            ++pi;
+            continue;
+        }
 
         const size_t chunk = config_.enable_chunked_prefill
                                  ? std::min(uncomputed, remaining_budget)
                                  : uncomputed;
+        // Do not preempt already-scheduled decode sequences just to advance a prefill chunk.
         if (!ensure_kv_capacity_for(sid, static_cast<int64_t>(chunk),
+                                    /*min_preemptable_decode_idx=*/running_decode_.size(),
                                     batch.radix_blocks_evicted, batch.preemptions_triggered)) {
+            ++pi;
             continue;
         }
         if (!kv_cache_.append_slots(sid, static_cast<int64_t>(chunk))) {
+            ++pi;
             continue;
         }
         batch.prefill_chunks.push_back(ScheduledPrefillChunk{
             sid,
             req.prompt_tokens_computed,
             chunk,
-            (req.prompt_tokens_computed + chunk) == req.prompt_tokens.size(),
+            (req.prompt_tokens_computed + chunk) == req.target_prefill_tokens(),
         });
         batch.total_prefill_tokens += chunk;
         remaining_budget = (chunk <= remaining_budget) ? (remaining_budget - chunk) : 0;
+        ++pi;
         if (!config_.enable_chunked_prefill) break;  // Unchunked baseline runs one full prompt
     }
 
-    // 3b. Admit new requests from waiting_queue_ while capacity & budget remain.
+    // 3b. Admit new (or recompute-requeued) requests from waiting_queue_ while capacity & budget remain.
     while (!waiting_queue_.empty() &&
            (running_decode_.size() + running_prefill_.size()) < config_.max_running_sequences &&
            (remaining_budget > 0 || (!config_.enable_chunked_prefill && batch.prefill_chunks.empty()))) {
         const SequenceId sid = waiting_queue_.front();
         InferenceRequest& req = requests_.at(sid);
 
+        // Full token sequence to prefill = original prompt + any preserved outputs from a Recompute preemption.
+        std::vector<int32_t> full_prefix = req.prompt_tokens;
+        full_prefix.insert(full_prefix.end(), req.output_tokens.begin(), req.output_tokens.end());
+
         // Query Radix-Tree prefix cache before allocating fresh KV blocks!
         PrefixMatchResult hit;
         if (config_.enable_prefix_cache && radix_cache_ != nullptr) {
-            hit = radix_cache_->match_prefix(req.prompt_tokens, /*pin=*/true,
+            hit = radix_cache_->match_prefix(full_prefix, /*pin=*/true,
                                              /*leave_one_token_uncached=*/true);
         }
 
-        const size_t uncomputed = req.prompt_tokens.size() - hit.matched_tokens;
+        const size_t uncomputed = full_prefix.size() - hit.matched_tokens;
         const size_t chunk = config_.enable_chunked_prefill
                                  ? std::min(uncomputed, remaining_budget)
                                  : uncomputed;
@@ -252,13 +295,12 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
             static_cast<size_t>((static_cast<int64_t>(chunk) + kv_cache_.block_size() - 1) /
                                 kv_cache_.block_size());
 
-        // Check if we can allocate blocks (evicting unpinned radix blocks if needed, without preempting live decodes just to admit new waiting req).
+        // Check if we can allocate blocks (evicting unpinned radix blocks if needed, without preempting live decodes).
         if (kv_cache_.free_block_count() < needed_blocks && radix_cache_ != nullptr) {
             batch.radix_blocks_evicted +=
                 radix_cache_->evict(needed_blocks - kv_cache_.free_block_count());
         }
         if (kv_cache_.free_block_count() < needed_blocks) {
-            // Unpin and defer admission until memory frees up!
             if (radix_cache_ != nullptr && hit.pinned_handle != kInvalidRadixHandle) {
                 radix_cache_->unpin(hit.pinned_handle);
             }
@@ -266,7 +308,7 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
         }
 
         waiting_queue_.pop_front();
-        req.prefix_cache_hit_tokens = hit.matched_tokens;
+        req.prefix_cache_hit_tokens += hit.matched_tokens;
         req.prompt_tokens_computed = hit.matched_tokens;
         req.pinned_prefix_handle = hit.pinned_handle;
         total_prefix_saved_tokens_ += hit.matched_tokens;
@@ -286,7 +328,7 @@ ScheduledBatch ContinuousBatchScheduler::schedule_step(double now_ms) {
             sid,
             req.prompt_tokens_computed,
             chunk,
-            (req.prompt_tokens_computed + chunk) == req.prompt_tokens.size(),
+            (req.prompt_tokens_computed + chunk) == req.target_prefill_tokens(),
         });
         batch.total_prefill_tokens += chunk;
         remaining_budget = (chunk <= remaining_budget) ? (remaining_budget - chunk) : 0;
@@ -343,16 +385,21 @@ void ContinuousBatchScheduler::complete_step(const ScheduledBatch& batch,
         }
     }
 
-    // 2. Complete prefill chunks
+    // 2. Complete prefill chunks (including Recompute re-prefills, preserving original TTFT & output_tokens!).
     for (const auto& chunk : batch.prefill_chunks) {
         InferenceRequest& req = requests_.at(chunk.seq_id);
         req.prompt_tokens_computed += chunk.chunk_len;
         if (chunk.is_final_chunk) {
-            req.first_token_time_ms = step_end_ms;
+            if (req.first_token_time_ms < 0.0) {
+                req.first_token_time_ms = step_end_ms;
+            }
+            if (!req.token_timestamps_ms.empty()) {
+                itl_samples_ms_.push_back(step_end_ms - req.token_timestamps_ms.back());
+            }
             req.token_timestamps_ms.push_back(step_end_ms);
-            req.output_tokens.push_back(lookup_tok(chunk.seq_id, 0));
+            req.output_tokens.push_back(lookup_tok(chunk.seq_id, req.output_tokens.size()));
 
-            // Move from running_prefill_ -> running_decode_ (or finish if max_new_tokens == 1)
+            // Move from running_prefill_ -> running_decode_ (or finish if max_new_tokens reached)
             auto pit = std::find(running_prefill_.begin(), running_prefill_.end(), chunk.seq_id);
             if (pit != running_prefill_.end()) running_prefill_.erase(pit);
 

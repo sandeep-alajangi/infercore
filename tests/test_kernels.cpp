@@ -221,4 +221,93 @@ INFERCORE_TEST(metal_msl_gpu_kernels_match_cpu_reference) {
     EXPECT_TRUE(max_abs_diff(yc, yg) < 1e-4f);
 }
 
+INFERCORE_TEST(metal_unaligned_gemv_group_size_cache_id_and_offset_regressions) {
+    auto cpu = create_cpu_backend();
+    auto metal = create_metal_backend();
+
+    // 1. Quantization with NaN/Inf does not invoke lround UB and yields finite results.
+    std::vector<float> extreme_w(64, 1.0f);
+    extreme_w[3] = std::numeric_limits<float>::quiet_NaN();
+    extreme_w[7] = std::numeric_limits<float>::infinity();
+    OwnedTensor ext_t = OwnedTensor::from_f32(extreme_w, {2, 32});
+    auto q8_ext = quantize_matrix_i8(ext_t.view(), 32);
+    auto q4_ext = quantize_matrix_i4(ext_t.view(), 32);
+    for (float v : dequantize_matrix_i8(q8_ext)) EXPECT_TRUE(std::isfinite(v));
+    for (float v : dequantize_matrix_i4(q4_ext)) EXPECT_TRUE(std::isfinite(v));
+
+    if (!metal) return;
+
+    // 2. Unaligned FP16 GEMV (cols=13, not divisible by 4 -> odd rows not half4-aligned!)
+    {
+        const int64_t N = 9, K = 13;
+        auto wv = make_random_vec(static_cast<size_t>(N * K), 3101, 0.2f);
+        auto xv = make_random_vec(static_cast<size_t>(K), 3102, 0.7f);
+        OwnedTensor wt = OwnedTensor::from_f32(wv, {N, K});
+        MatrixF16 wf16 = convert_to_f16_matrix(wt.view());
+        std::vector<float> yc(static_cast<size_t>(N)), yg(static_cast<size_t>(N));
+        cpu->gemv_f16(xv.data(), wf16, yc.data());
+        metal->gemv_f16(xv.data(), wf16, yg.data());
+        EXPECT_TRUE(max_abs_diff(yc, yg) < 1e-4f);
+    }
+
+    // 3. INT8 GEMV with group_size=6 (not a multiple of 4 -> tests exact per-column scale lookup!)
+    {
+        const int64_t N = 11, K = 18;
+        auto wv = make_random_vec(static_cast<size_t>(N * K), 3201, 0.5f);
+        // Amplify every second group by 20x so wrong group scale would cause huge error!
+        for (int64_t r = 0; r < N; ++r) {
+            for (int64_t c = 6; c < 12; ++c) wv[static_cast<size_t>(r * K + c)] *= 20.0f;
+        }
+        auto xv = make_random_vec(static_cast<size_t>(K), 3202, 1.0f);
+        OwnedTensor wt = OwnedTensor::from_f32(wv, {N, K});
+        QuantizedMatrixI8 wi8 = quantize_matrix_i8(wt.view(), /*group_size=*/6);
+        std::vector<float> yc(static_cast<size_t>(N)), yg(static_cast<size_t>(N));
+        cpu->gemv_i8(xv.data(), wi8, yc.data());
+        metal->gemv_i8(xv.data(), wi8, yg.data());
+        EXPECT_TRUE(max_abs_diff(yc, yg) < 1e-3f);
+    }
+
+    // 4. Metal weight cache ID isolation: identical head/tail bytes with different middle weights never collide!
+    {
+        const int64_t N = 4, K = 16;
+        std::vector<float> w1(static_cast<size_t>(N * K), 0.0f);
+        std::vector<float> w2(static_cast<size_t>(N * K), 0.0f);
+        w1[0] = 1.0f; w1[N * K - 1] = 2.0f;
+        w2[0] = 1.0f; w2[N * K - 1] = 2.0f;
+        w1[20] = 5.0f;
+        w2[20] = -5.0f;
+        std::vector<float> xv(static_cast<size_t>(K), 1.0f);
+
+        OwnedTensor t1 = OwnedTensor::from_f32(w1, {N, K});
+        OwnedTensor t2 = OwnedTensor::from_f32(w2, {N, K});
+        MatrixF16 m1 = convert_to_f16_matrix(t1.view());
+        MatrixF16 m2 = convert_to_f16_matrix(t2.view());
+        EXPECT_TRUE(m1.cache_id != m2.cache_id);
+
+        std::vector<float> y1(static_cast<size_t>(N)), y2(static_cast<size_t>(N));
+        metal->gemv_f16(xv.data(), m1, y1.data());
+        metal->gemv_f16(xv.data(), m2, y2.data());
+        EXPECT_NEAR(y1[1], 5.0f, 1e-3f);
+        EXPECT_NEAR(y2[1], -5.0f, 1e-3f);
+    }
+
+    // 5. Metal FlashAttention signed query_pos_offset < 0 produces clean zeros without unsigned underflow!
+    {
+        const int64_t seq_q = 4, seq_kv = 4, hq = 2, hkv = 2, d = 32;
+        auto Q = make_random_vec(static_cast<size_t>(seq_q * hq * d), 3301, 0.25f);
+        auto K = make_random_vec(static_cast<size_t>(seq_kv * hkv * d), 3302, 0.25f);
+        auto V = make_random_vec(static_cast<size_t>(seq_kv * hkv * d), 3303, 0.25f);
+        std::vector<float> O_gpu(Q.size(), 99.0f);
+        metal->flash_attention_causal(Q.data(), K.data(), V.data(), O_gpu.data(),
+                                      seq_q, seq_kv, hq, hkv, d, /*query_pos_offset=*/-2);
+        // Queries 0 and 1 have max_kv < 0 => must be zeroed cleanly!
+        for (int64_t i = 0; i < 2 * hq * d; ++i) {
+            EXPECT_NEAR(O_gpu[static_cast<size_t>(i)], 0.0f, 1e-6f);
+        }
+        // Zero-length guard should return safely without crashing.
+        metal->flash_attention_causal(Q.data(), K.data(), V.data(), O_gpu.data(),
+                                      0, seq_kv, hq, hkv, d, 0);
+    }
+}
+
 INFERCORE_TEST_MAIN()

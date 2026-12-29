@@ -219,4 +219,72 @@ INFERCORE_TEST(radix_prefix_cache_exact_paged_attention_equivalence) {
     EXPECT_EQ(kv.free_block_count(), 32u);
 }
 
+INFERCORE_TEST(radix_double_unpin_guard_partial_lru_touch_and_rollback_regressions) {
+    const ModelConfig cfg = ModelConfig::tiny_test();
+    PagedKVCache kv(cfg, /*num_blocks=*/16, /*block_size=*/16);
+    RadixPrefixCache radix(kv, /*cost_weight=*/0.0);  // Pure LRU so recency effect is exact
+
+    auto tok_a = make_tokens(100, 48);  // 3 blocks on one compressed edge
+    auto tok_b = make_tokens(500, 32);  // 2 blocks on second edge
+
+    kv.create_sequence(1);
+    EXPECT_TRUE(kv.append_slots(1, 48));
+    radix.insert_prefix(tok_a, kv.block_table(1).blocks);
+    kv.free_sequence(1);
+
+    kv.create_sequence(2);
+    EXPECT_TRUE(kv.append_slots(2, 32));
+    radix.insert_prefix(tok_b, kv.block_table(2).blocks);
+    kv.free_sequence(2);
+
+    // 1. Unpinned partial match on edge A (first 2 blocks) must refresh A's LRU tick so B is evicted first!
+    std::vector<int32_t> partial_a(tok_a.begin(), tok_a.begin() + 33);
+    auto phit = radix.match_prefix(partial_a, /*pin=*/false);
+    EXPECT_EQ(phit.matched_blocks.size(), 2u);
+
+    EXPECT_EQ(radix.evict(2), 2u);
+    // B must be evicted; A must still be cached!
+    std::vector<int32_t> probe_b = tok_b;
+    probe_b.push_back(1);
+    EXPECT_EQ(radix.match_prefix(probe_b, false).matched_blocks.size(), 0u);
+    EXPECT_EQ(radix.match_prefix(partial_a, false).matched_blocks.size(), 2u);
+
+    // 2. Double-unpin throws logic_error and CANNOT steal another request's pin!
+    std::vector<int32_t> full_a = tok_a;
+    full_a.push_back(7);
+    auto p1 = radix.match_prefix(full_a, /*pin=*/true);
+    auto p2 = radix.match_prefix(partial_a, /*pin=*/true);  // Splits A into upper(2) -> lower(1)
+    EXPECT_TRUE(p1.pinned_handle != p2.pinned_handle);
+
+    radix.unpin(p2.pinned_handle);  // Valid first unpin on upper
+    bool threw_double_unpin = false;
+    try {
+        radix.unpin(p2.pinned_handle);  // Second unpin MUST throw and NOT decrement p1's pin on upper!
+    } catch (const std::logic_error&) {
+        threw_double_unpin = true;
+    }
+    EXPECT_TRUE(threw_double_unpin);
+    // Because p1 is still pinned at lower, upper MUST still be protected from eviction!
+    EXPECT_EQ(radix.evict(3), 0u);
+
+    radix.unpin(p1.pinned_handle);
+    EXPECT_EQ(radix.evict(3), 3u);
+    EXPECT_EQ(kv.free_block_count(), 16u);
+
+    // 3. Mid-loop invalid BlockId in insert_prefix rolls back already-retained blocks!
+    const BlockId valid_b = kv.allocate_block();
+    const uint32_t rc_before = kv.ref_count(valid_b);
+    const std::vector<BlockId> bad_blks = {valid_b, 9999};
+    bool threw_insert = false;
+    try {
+        radix.insert_prefix(tok_b, bad_blks);
+    } catch (const std::exception&) {
+        threw_insert = true;
+    }
+    EXPECT_TRUE(threw_insert);
+    EXPECT_EQ(kv.ref_count(valid_b), rc_before);
+    kv.release_block(valid_b);
+    EXPECT_EQ(kv.free_block_count(), 16u);
+}
+
 INFERCORE_TEST_MAIN()

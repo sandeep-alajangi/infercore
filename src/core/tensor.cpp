@@ -46,9 +46,33 @@ size_t dtype_element_bits(DType dt) noexcept {
     return 0;
 }
 
-size_t dtype_nbytes(DType dt, size_t numel) noexcept {
+size_t dtype_nbytes(DType dt, size_t numel) {
     const size_t bits = dtype_element_bits(dt);
-    return (numel * bits + 7) / 8;
+    if (bits == 0 || numel == 0) return 0;
+    const size_t max_safe = (std::numeric_limits<size_t>::max() - 7u) / bits;
+    if (numel > max_safe) {
+        throw std::overflow_error("dtype_nbytes overflow");
+    }
+    return (numel * bits + 7u) / 8u;
+}
+
+size_t compute_shape_numel(std::span<const int64_t> shape) {
+    // 0-D scalar tensor (`shape: []`) has 1 element per Safetensors/NumPy/PyTorch convention.
+    size_t total = 1;
+    for (int64_t d : shape) {
+        if (d < 0) {
+            throw std::invalid_argument("Negative tensor dimension");
+        }
+        const size_t ud = static_cast<size_t>(d);
+        if (ud == 0) {
+            total = 0;
+        } else if (total > std::numeric_limits<size_t>::max() / ud) {
+            throw std::overflow_error("Tensor numel overflow");
+        } else {
+            total *= ud;
+        }
+    }
+    return total;
 }
 
 // IEEE-754 binary16 (1 sign | 5 exponent (bias 15) | 10 mantissa) -> binary32.
@@ -137,21 +161,24 @@ uint16_t f32_to_f16(float value) noexcept {
 
 void convert_to_f32(const void* src, DType src_dtype, float* dst, size_t numel) {
     if (numel == 0) return;
+    const auto* bytes = static_cast<const std::byte*>(src);
     switch (src_dtype) {
         case DType::F32:
             std::memcpy(dst, src, numel * sizeof(float));
             return;
         case DType::BF16: {
-            const auto* s = static_cast<const uint16_t*>(src);
             for (size_t i = 0; i < numel; ++i) {
-                dst[i] = bf16_to_f32(s[i]);
+                uint16_t bits = 0;
+                std::memcpy(&bits, bytes + i * sizeof(uint16_t), sizeof(uint16_t));
+                dst[i] = bf16_to_f32(bits);
             }
             return;
         }
         case DType::F16: {
-            const auto* s = static_cast<const uint16_t*>(src);
             for (size_t i = 0; i < numel; ++i) {
-                dst[i] = f16_to_f32(s[i]);
+                uint16_t bits = 0;
+                std::memcpy(&bits, bytes + i * sizeof(uint16_t), sizeof(uint16_t));
+                dst[i] = f16_to_f32(bits);
             }
             return;
         }
@@ -168,28 +195,8 @@ void convert_to_f32(const void* src, DType src_dtype, float* dst, size_t numel) 
     }
 }
 
-namespace {
-
-size_t compute_numel(const std::vector<int64_t>& shape) {
-    if (shape.empty()) return 0;
-    size_t total = 1;
-    for (int64_t d : shape) {
-        if (d < 0) {
-            throw std::invalid_argument("Negative tensor dimension");
-        }
-        const size_t ud = static_cast<size_t>(d);
-        if (ud != 0 && total > std::numeric_limits<size_t>::max() / ud) {
-            throw std::overflow_error("Tensor numel overflow");
-        }
-        total *= ud;
-    }
-    return total;
-}
-
-}  // namespace
-
 TensorView::TensorView(const std::byte* data, DType dtype, std::vector<int64_t> shape, size_t nbytes)
-    : data_(data), dtype_(dtype), shape_(std::move(shape)), numel_(compute_numel(shape_)), nbytes_(nbytes) {
+    : data_(data), dtype_(dtype), shape_(std::move(shape)), numel_(compute_shape_numel(shape_)), nbytes_(nbytes) {
     const size_t expected = dtype_nbytes(dtype_, numel_);
     if (nbytes_ < expected) {
         throw std::invalid_argument("TensorView buffer too small for declared shape and dtype");
@@ -200,12 +207,18 @@ std::span<const float> TensorView::as_f32() const {
     if (dtype_ != DType::F32) {
         throw std::runtime_error("TensorView::as_f32 called on non-F32 tensor");
     }
+    if (numel_ > 0 && (reinterpret_cast<uintptr_t>(data_) % alignof(float)) != 0) {
+        throw std::runtime_error("TensorView::as_f32 unaligned backing pointer");
+    }
     return {reinterpret_cast<const float*>(data_), numel_};
 }
 
 std::span<const uint16_t> TensorView::as_u16() const {
     if (dtype_ != DType::BF16 && dtype_ != DType::F16) {
         throw std::runtime_error("TensorView::as_u16 called on non-16-bit tensor");
+    }
+    if (numel_ > 0 && (reinterpret_cast<uintptr_t>(data_) % alignof(uint16_t)) != 0) {
+        throw std::runtime_error("TensorView::as_u16 unaligned backing pointer");
     }
     return {reinterpret_cast<const uint16_t*>(data_), numel_};
 }
@@ -241,7 +254,7 @@ void OwnedTensor::AlignedDeleter::operator()(std::byte* ptr) const noexcept {
 }
 
 OwnedTensor::OwnedTensor(DType dtype, std::vector<int64_t> shape)
-    : dtype_(dtype), shape_(std::move(shape)), numel_(compute_numel(shape_)),
+    : dtype_(dtype), shape_(std::move(shape)), numel_(compute_shape_numel(shape_)),
       nbytes_(dtype_nbytes(dtype_, numel_)) {
     if (nbytes_ > 0) {
         void* ptr = nullptr;

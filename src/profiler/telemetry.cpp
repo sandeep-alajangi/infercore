@@ -60,7 +60,13 @@ void PerfettoTracer::record_span(std::string_view cat,
     ev.decode_tokens = decode_tokens;
     copy_fixed_str(ev.cat, sizeof(ev.cat), cat);
     copy_fixed_str(ev.name, sizeof(ev.name), name);
+    // Serialize concurrent producers safely via lightweight atomic spinlock while keeping
+    // the consumer drain path completely lock-free wrt the SPSC ring handoff.
+    while (producer_lock_.test_and_set(std::memory_order_acquire)) {
+        // Spin briefly (critical section is ~10 ns).
+    }
     (void)ring_.try_push(ev);
+    producer_lock_.clear(std::memory_order_release);
 }
 
 void PerfettoTracer::drain_available() {

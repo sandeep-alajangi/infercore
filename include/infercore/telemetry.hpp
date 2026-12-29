@@ -131,6 +131,7 @@ private:
     void drain_available();
 
     std::chrono::steady_clock::time_point epoch_;
+    alignas(64) std::atomic_flag producer_lock_ = ATOMIC_FLAG_INIT;
     SpscRingBuffer<TraceEvent, 16384> ring_;
     size_t max_retained_events_ = 2048;
 
